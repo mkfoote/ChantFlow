@@ -63,6 +63,11 @@ typedef enum {
 } CWLayoutItemType;
 
 typedef struct {
+    size_t offset, length; /* UTF-8 byte range in the cell's document text. */
+    float width;
+} CWCellLine;
+
+typedef struct {
     CWLayoutItemType type;
     float x, y, width, height;
     const char *text;
@@ -72,8 +77,14 @@ typedef struct {
     uint32_t block_index;
     uint32_t row;
     uint32_t column;
-    size_t text_offset; /* For CW_ITEM_TEXT, UTF-8 byte offset in the paragraph. */
+    size_t text_offset; /* UTF-8 byte offset of text in the paragraph or cell. */
+    const CWCellLine *cell_lines; /* Borrowed from the snapshot. */
+    size_t cell_line_count;
+    float cell_line_height;
 } CWLayoutItem;
+
+#define CW_CELL_PADDING_X 6.0f
+#define CW_CELL_PADDING_Y 5.0f
 
 typedef struct {
     CWLayoutItemType type;

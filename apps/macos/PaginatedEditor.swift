@@ -5,7 +5,6 @@ import SwiftUI
 
 struct PaginatedEditor: NSViewRepresentable {
     @ObservedObject var engine: EditorEngine
-    let editCell: (DocumentTextEdit) -> Void
 
     func makeNSView(context: Context) -> EditorScrollView {
         let scroll = EditorScrollView()
@@ -18,7 +17,6 @@ struct PaginatedEditor: NSViewRepresentable {
 
     func updateNSView(_ scroll: EditorScrollView, context: Context) {
         guard let editor = scroll.documentView as? InlinePageView else { return }
-        editor.editCell = editCell
         editor.refresh()
         editor.focusRequestedParagraph()
     }
@@ -69,11 +67,16 @@ private struct TextFragment {
     let background: NSColor?
 
     init(_ item: CWLayoutItem) {
-        rect = item.rect
-        text = item.text.map { String(cString: $0) } ?? ""
-        bytes = item.text_offset..<(item.text_offset + text.utf8.count)
-        shape = CTLineCreateWithAttributedString(styledText(text, item.style))
-        background = item.style.background.a == 0 ? nil : nativeColor(item.style.background)
+        self.init(rect: item.rect, text: item.text.map { String(cString: $0) } ?? "",
+                  offset: item.text_offset, style: item.style)
+    }
+
+    init(rect: CGRect, text: String, offset: Int, style: CWTextStyle) {
+        self.rect = rect
+        self.text = text
+        bytes = offset..<(offset + text.utf8.count)
+        shape = CTLineCreateWithAttributedString(styledText(text, style))
+        background = style.background.a == 0 ? nil : nativeColor(style.background)
     }
 
     func byte(at x: CGFloat) -> Int {
@@ -95,7 +98,7 @@ private extension CWLayoutItem {
 }
 
 private struct VisualLine {
-    let block: UInt32
+    let target: EditorTextTarget
     let page: Int
     var rect: CGRect
     var fragments: [TextFragment]
@@ -113,21 +116,30 @@ private struct VisualLine {
     }
 }
 
+private struct VisualCell {
+    let rect: CGRect
+    let fill: NSColor
+    let lines: Range<Int>
+}
+
 final class InlinePageView: NSView, @preconcurrency NSTextInputClient {
     private let engine: EditorEngine
-    var editCell: ((DocumentTextEdit) -> Void)?
     private var renderedRevision = -1
     private var lines: [VisualLine] = []
     private var pageLines: [Range<Int>] = []
+    private var pageCells: [[VisualCell]] = []
+    private var targetLines: [EditorTextTarget: [Int]] = [:]
+    private var textOrder: [EditorTextTarget] = []
     private let padding: CGFloat = 36
     private let gap: CGFloat = 28
     private var handledRequest: UInt32?
 
-    private var block: UInt32?
+    private var activeTarget: EditorTextTarget?
     private var committedText = ""
     private var anchor = 0
     private var head = 0
     private var preferredLine: Int?
+    private var preferredPage: Int?
     private var verticalX: CGFloat?
     private var draggingSelection = false
     private struct Composition {
@@ -154,7 +166,7 @@ final class InlinePageView: NSView, @preconcurrency NSTextInputClient {
     required init?(coder: NSCoder) { nil }
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
-    override func accessibilityValue() -> Any? { block == nil ? nil : visibleText }
+    override func accessibilityValue() -> Any? { activeTarget == nil ? nil : visibleText }
     override func accessibilitySelectedText() -> String? {
         (visibleText as NSString).substring(with: selectedRange())
     }
@@ -188,30 +200,72 @@ final class InlinePageView: NSView, @preconcurrency NSTextInputClient {
         renderedRevision = engine.revision
         lines.removeAll(keepingCapacity: true)
         pageLines.removeAll(keepingCapacity: true)
+        pageCells.removeAll(keepingCapacity: true)
+        targetLines.removeAll(keepingCapacity: true)
+        textOrder.removeAll(keepingCapacity: true)
         for page in 0..<engine.pageCount {
             let start = lines.count
+            var cells: [VisualCell] = []
             for index in 0..<engine.itemCount(page: page) {
-                guard let item = engine.item(page: page, index: index), item.type == CW_ITEM_TEXT else { continue }
+                guard let item = engine.item(page: page, index: index) else { continue }
+                if item.type == CW_ITEM_TABLE_CELL {
+                    let first = lines.count
+                    addCellLines(item, page: page)
+                    cells.append(VisualCell(rect: item.rect, fill: nativeColor(item.fill),
+                                            lines: first..<lines.count))
+                    continue
+                }
+                guard item.type == CW_ITEM_TEXT else { continue }
+                let target = EditorTextTarget.paragraph(item.block_index)
                 let fragment = TextFragment(item)
-                if lines.count > start, lines[lines.count - 1].block == item.block_index,
+                if lines.count > start, lines[lines.count - 1].target == target,
                    lines[lines.count - 1].rect.minY == fragment.rect.minY {
                     lines[lines.count - 1].rect = lines[lines.count - 1].rect.union(fragment.rect)
                     lines[lines.count - 1].fragments.append(fragment)
                 } else {
-                    lines.append(VisualLine(block: item.block_index, page: page, rect: fragment.rect,
-                                            fragments: [fragment]))
+                    addLine(target, page: page, fragment: fragment)
                 }
             }
             pageLines.append(start..<lines.count)
+            pageCells.append(cells)
         }
         resizeToViewport()
         updateCaret()
     }
 
+    private func addLine(_ target: EditorTextTarget, page: Int, fragment: TextFragment) {
+        if targetLines[target] == nil { textOrder.append(target) }
+        targetLines[target, default: []].append(lines.count)
+        lines.append(VisualLine(target: target, page: page, rect: fragment.rect, fragments: [fragment]))
+    }
+
+    private func addCellLines(_ item: CWLayoutItem, page: Int) {
+        let target = EditorTextTarget.cell(table: item.block_index, row: item.row, column: item.column)
+        let x = item.rect.minX + CGFloat(CW_CELL_PADDING_X)
+        let y = item.rect.minY + CGFloat(CW_CELL_PADDING_Y)
+        let height = CGFloat(item.cell_line_height)
+        guard let spans = item.cell_lines, let text = item.text else {
+            // A short cell still has an insertion point in a continued row.
+            let rect = CGRect(x: x, y: y, width: 0, height: height)
+            addLine(target, page: page,
+                    fragment: TextFragment(rect: rect, text: "", offset: item.text_offset, style: item.style))
+            return
+        }
+        for index in 0..<item.cell_line_count {
+            let span = spans[index]
+            let bytes = UnsafeRawBufferPointer(start: text.advanced(by: span.offset - item.text_offset),
+                                               count: span.length)
+            let rect = CGRect(x: x, y: y + CGFloat(index) * height,
+                              width: CGFloat(span.width), height: height)
+            addLine(target, page: page, fragment: TextFragment(
+                rect: rect, text: String(decoding: bytes, as: UTF8.self), offset: span.offset, style: item.style))
+        }
+    }
+
     func focusRequestedParagraph() {
         guard let request = engine.requestedParagraph, request != handledRequest else { return }
         handledRequest = request
-        activate(request, atByte: 0, line: nil, extending: false)
+        activate(.paragraph(request), atByte: 0, line: nil, extending: false)
     }
 
     private func pageRect(_ page: Int) -> CGRect {
@@ -244,12 +298,18 @@ final class InlinePageView: NSView, @preconcurrency NSTextInputClient {
             context.saveGState()
             context.clip(to: paper)
             context.translateBy(x: paper.minX, y: paper.minY)
+            for cell in pageCells[page] {
+                cell.fill.setFill()
+                cell.rect.fill()
+                NSColor.gray.withAlphaComponent(0.55).setStroke()
+                NSBezierPath(rect: cell.rect).stroke()
+            }
             for index in pageLines[page] {
                 let line = lines[index]
                 for fragment in line.fragments {
                     fragment.background?.setFill()
                     if fragment.background != nil { fragment.rect.fill() }
-                    if line.block == block {
+                    if line.target == activeTarget {
                         if let selection, let rect = span(selection, in: fragment) {
                             NSColor.selectedContentBackgroundColor.withAlphaComponent(0.30).setFill()
                             rect.fill()
@@ -259,12 +319,15 @@ final class InlinePageView: NSView, @preconcurrency NSTextInputClient {
                             CGRect(x: rect.minX, y: rect.maxY - 1, width: rect.width, height: 1).fill()
                         }
                     }
-                    draw(fragment, in: context)
+                    if case .paragraph = line.target {
+                        draw(fragment, in: context, showEmptyMarker: true)
+                    } else {
+                        draw(fragment, in: context, showEmptyMarker: false)
+                    }
                 }
             }
             for index in 0..<engine.itemCount(page: page) {
                 guard let item = engine.item(page: page, index: index) else { continue }
-                if item.type == CW_ITEM_TABLE_CELL { drawCell(item) }
                 if item.type == CW_ITEM_IMAGE { drawImage(item) }
             }
             context.restoreGState()
@@ -280,8 +343,9 @@ final class InlinePageView: NSView, @preconcurrency NSTextInputClient {
                       width: max(1, abs(end - start)), height: fragment.rect.height)
     }
 
-    private func draw(_ fragment: TextFragment, in context: CGContext) {
+    private func draw(_ fragment: TextFragment, in context: CGContext, showEmptyMarker: Bool) {
         guard !fragment.text.isEmpty else {
+            guard showEmptyMarker else { return }
             ("¶" as NSString).draw(at: fragment.rect.origin,
                                    withAttributes: [.foregroundColor: NSColor.gray,
                                                     .font: NSFont.systemFont(ofSize: 12)])
@@ -298,20 +362,6 @@ final class InlinePageView: NSView, @preconcurrency NSTextInputClient {
         context.restoreGState()
     }
 
-    private func drawCell(_ item: CWLayoutItem) {
-        nativeColor(item.fill).setFill()
-        item.rect.fill()
-        NSColor.gray.withAlphaComponent(0.55).setStroke()
-        NSBezierPath(rect: item.rect).stroke()
-        let rect = item.rect.insetBy(dx: 6, dy: 5)
-        if item.style.background.a != 0 {
-            nativeColor(item.style.background).setFill()
-            rect.fill()
-        }
-        let text = item.text.map { String(cString: $0) } ?? ""
-        styledText(text, item.style).draw(with: rect, options: [.usesLineFragmentOrigin, .usesFontLeading])
-    }
-
     private func drawImage(_ item: CWLayoutItem) {
         if let resource = item.resource.map({ String(cString: $0) }),
            let image = NSImage(contentsOfFile: resource) {
@@ -325,24 +375,36 @@ final class InlinePageView: NSView, @preconcurrency NSTextInputClient {
         }
     }
 
-    private func hit(_ point: CGPoint, restrictingTo block: UInt32? = nil) -> (index: Int, byte: Int)? {
+    private func hit(_ point: CGPoint, restrictingTo target: EditorTextTarget? = nil) -> (index: Int, byte: Int)? {
         let stride = CGFloat(engine.pageSetup.height) + gap
-        let indices: Range<Int>
-        if block == nil {
+        let indices: [Int]
+        let isCellHit: Bool
+        if let target {
+            indices = targetLines[target] ?? []
+            isCellHit = false
+        } else {
             guard point.y >= padding else { return nil }
             let page = Int((point.y - padding) / stride)
             guard pageLines.indices.contains(page), pageRect(page).contains(point) else { return nil }
-            indices = pageLines[page]
-        } else {
-            indices = lines.indices
+            let origin = pageRect(page).origin
+            let local = CGPoint(x: point.x - origin.x, y: point.y - origin.y)
+            if let cell = pageCells[page].first(where: { $0.rect.contains(local) }) {
+                indices = Array(cell.lines)
+                isCellHit = true
+            } else {
+                indices = pageLines[page].filter {
+                    if case .paragraph = lines[$0].target { return true }
+                    return false
+                }
+                isCellHit = false
+            }
         }
         var match: (index: Int, distance: CGFloat)?
         for index in indices {
             let line = lines[index]
-            if let block, line.block != block { continue }
             let rect = rectOnDocument(line.rect, page: line.page)
             let distance = abs(rect.midY - point.y)
-            if block == nil && distance > rect.height / 2 + 3 { continue }
+            if target == nil && !isCellHit && distance > rect.height / 2 + 3 { continue }
             if distance < (match?.distance ?? .infinity) { match = (index, distance) }
         }
         guard let index = match?.index else { return nil }
@@ -354,27 +416,19 @@ final class InlinePageView: NSView, @preconcurrency NSTextInputClient {
         unmarkText()
         let point = convert(event.locationInWindow, from: nil)
         if let result = hit(point) {
-            activate(lines[result.index].block, atByte: result.byte, line: result.index,
+            activate(lines[result.index].target, atByte: result.byte, line: result.index,
                      extending: event.modifierFlags.contains(.shift))
             if event.clickCount == 2 { selectWord() }
             draggingSelection = true
             return
         }
         draggingSelection = false
-        if event.clickCount == 2 {
-            let page = Int((point.y - padding) / (CGFloat(engine.pageSetup.height) + gap))
-            let paper = pageRect(page)
-            if pageLines.indices.contains(page), paper.contains(point),
-               let edit = engine.beginCellEdit(page: page, at: CGPoint(x: point.x - paper.minX, y: point.y - paper.minY)) {
-                editCell?(edit)
-            }
-        }
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard draggingSelection, let block else { return }
+        guard draggingSelection, let activeTarget else { return }
         autoscroll(with: event)
-        if let result = hit(convert(event.locationInWindow, from: nil), restrictingTo: block),
+        if let result = hit(convert(event.locationInWindow, from: nil), restrictingTo: activeTarget),
            let index = utf16Offset(result.byte, in: visibleText) {
             setHead(nearestBoundary(index), extending: true, line: result.index)
         }
@@ -382,16 +436,17 @@ final class InlinePageView: NSView, @preconcurrency NSTextInputClient {
 
     override func mouseUp(with event: NSEvent) { draggingSelection = false }
 
-    private func activate(_ target: UInt32, atByte byte: Int, line: Int?, extending: Bool) {
-        let sameParagraph = target == block
-        if !sameParagraph {
-            guard let edit = engine.beginParagraphEdit(target) else { return }
+    private func activate(_ target: EditorTextTarget, atByte byte: Int, line: Int?, extending: Bool) {
+        let sameTarget = target == activeTarget
+        if !sameTarget {
+            guard let edit = engine.beginEdit(target) else { return }
             committedText = edit.text
-            block = target
+            activeTarget = target
+            preferredPage = nil
         }
         let offset = nearestBoundary(utf16Offset(byte, in: committedText) ?? 0)
         window?.makeFirstResponder(self)
-        setHead(offset, extending: extending && sameParagraph, line: line)
+        setHead(offset, extending: extending && sameTarget, line: line)
     }
 
     private var visibleText: String {
@@ -434,6 +489,7 @@ final class InlinePageView: NSView, @preconcurrency NSTextInputClient {
         if !extending { anchor = index }
         head = index
         preferredLine = line
+        if let line { preferredPage = lines[line].page }
         if !keepColumn { verticalX = nil }
         updateCaret(reveal: true)
     }
@@ -441,13 +497,19 @@ final class InlinePageView: NSView, @preconcurrency NSTextInputClient {
     private func lineIndex(at byte: Int) -> Int? {
         if let preferredLine, lines.indices.contains(preferredLine) {
             let line = lines[preferredLine]
-            if line.block == block && (line.start...line.end).contains(byte) { return preferredLine }
+            if line.target == activeTarget && (line.start...line.end).contains(byte) { return preferredLine }
         }
-        // At soft wraps prefer the start of the new line.
-        return lines.indices.last { index in
+        guard let activeTarget else { return nil }
+        let candidates = (targetLines[activeTarget] ?? []).filter { index in
             let line = lines[index]
-            return line.block == block && (line.start...line.end).contains(byte)
+            return (line.start...line.end).contains(byte)
         }
+        // Keep the caret in the copy of a repeated header that the user clicked.
+        if let preferredPage,
+           let closest = candidates.reversed().min(by: {
+               abs(lines[$0].page - preferredPage) < abs(lines[$1].page - preferredPage)
+           }) { return closest }
+        return candidates.last
     }
 
     private func caretRect(at index: Int) -> CGRect? {
@@ -458,10 +520,14 @@ final class InlinePageView: NSView, @preconcurrency NSTextInputClient {
 
     private func updateCaret(reveal: Bool = false, focused: Bool? = nil) {
         needsDisplay = true
-        guard let rect = caretRect(at: head), focused ?? (window?.firstResponder === self) else {
+        guard let byte = byteOffset(head, in: visibleText), let index = lineIndex(at: byte),
+              focused ?? (window?.firstResponder === self) else {
             insertionIndicator.displayMode = .hidden
             return
         }
+        let line = lines[index]
+        preferredPage = line.page
+        let rect = rectOnDocument(line.caret(at: byte), page: line.page)
         insertionIndicator.frame = rect
         insertionIndicator.displayMode = selectedRange().length == 0 ? .automatic : .hidden
         if reveal { scrollToVisible(rect.insetBy(dx: -10, dy: -24)) }
@@ -469,7 +535,7 @@ final class InlinePageView: NSView, @preconcurrency NSTextInputClient {
     }
 
     override func keyDown(with event: NSEvent) {
-        guard block != nil else { super.keyDown(with: event); return }
+        guard activeTarget != nil else { super.keyDown(with: event); return }
         interpretKeyEvents([event])
     }
 
@@ -491,8 +557,8 @@ final class InlinePageView: NSView, @preconcurrency NSTextInputClient {
     }
 
     func characterIndex(for point: NSPoint) -> Int {
-        guard let window, let block,
-              let result = hit(convert(window.convertPoint(fromScreen: point), from: nil), restrictingTo: block)
+        guard let window, let activeTarget,
+              let result = hit(convert(window.convertPoint(fromScreen: point), from: nil), restrictingTo: activeTarget)
         else { return NSNotFound }
         return utf16Offset(result.byte, in: visibleText) ?? NSNotFound
     }
@@ -504,8 +570,8 @@ final class InlinePageView: NSView, @preconcurrency NSTextInputClient {
     }
 
     private func replace(_ range: NSRange, with text: String) {
-        guard let block, let bytes = bytes(for: range, in: committedText),
-              let edit = engine.beginParagraphEdit(block), edit.replace(bytes, with: text),
+        guard let activeTarget, let bytes = bytes(for: range, in: committedText),
+              let edit = engine.beginEdit(activeTarget), edit.replace(bytes, with: text),
               engine.apply(edit) else { NSSound.beep(); return }
         committedText = (committedText as NSString).replacingCharacters(in: range, with: text)
         composition = nil
@@ -534,7 +600,7 @@ final class InlinePageView: NSView, @preconcurrency NSTextInputClient {
     }
 
     func setMarkedText(_ value: Any, selectedRange: NSRange, replacementRange: NSRange) {
-        guard let block, let text = inputString(value) else { return }
+        guard let activeTarget, let text = inputString(value) else { return }
         let existing = composition
         let base = existing?.baseRange ?? (replacementRange.location == NSNotFound ? self.selectedRange() : replacementRange)
         let markedText: String
@@ -551,7 +617,7 @@ final class InlinePageView: NSView, @preconcurrency NSTextInputClient {
         }
         if markedText.isEmpty { cancelComposition(); return }
         guard let bytes = bytes(for: base, in: committedText),
-              let edit = engine.beginParagraphEdit(block), edit.replace(bytes, with: markedText),
+              let edit = engine.beginEdit(activeTarget), edit.replace(bytes, with: markedText),
               engine.showPreview(edit) else { NSSound.beep(); return }
         composition = Composition(baseRange: base, text: markedText,
                                   previousAnchor: existing?.previousAnchor ?? anchor,
@@ -606,6 +672,8 @@ final class InlinePageView: NSView, @preconcurrency NSTextInputClient {
         switch NSStringFromSelector(selector) {
         case "insertNewline:", "insertLineBreak:":
             insertText("\n", replacementRange: NSRange(location: NSNotFound, length: 0))
+        case "insertTab:" where isEditingCell: moveToCell(by: 1)
+        case "insertBacktab:" where isEditingCell: moveToCell(by: -1)
         case "deleteBackward:": delete(forward: false)
         case "deleteForward:": delete(forward: true)
         case "moveLeft:", "moveBackward:": moveHorizontally(forward: false, extending: false)
@@ -627,6 +695,31 @@ final class InlinePageView: NSView, @preconcurrency NSTextInputClient {
         case "cancelOperation:": cancelComposition()
         default: super.doCommand(by: selector)
         }
+    }
+
+    private var isEditingCell: Bool {
+        if case .cell = activeTarget { return true }
+        return false
+    }
+
+    private func moveToCell(by direction: Int) {
+        unmarkText()
+        guard case .cell(let table, _, _) = activeTarget,
+              let activeTarget, let index = textOrder.firstIndex(of: activeTarget),
+              textOrder.indices.contains(index + direction) else { return }
+        let neighbor = textOrder[index + direction]
+        guard case .cell(let neighborTable, _, _) = neighbor, neighborTable == table else { return }
+        activateEdge(of: neighbor, end: false)
+    }
+
+    private func activateEdge(of target: EditorTextTarget, end: Bool) {
+        guard let indices = targetLines[target],
+              let edge = end ? indices.last : indices.first else { return }
+        let byte = end ? lines[edge].end : lines[edge].start
+        let page = preferredPage ?? lines[edge].page
+        let nearest = indices.filter { (lines[$0].start...lines[$0].end).contains(byte) }
+            .min { abs(lines[$0].page - page) < abs(lines[$1].page - page) }
+        activate(target, atByte: byte, line: nearest ?? edge, extending: false)
     }
 
     private func adjacentBoundary(forward: Bool) -> Int {
@@ -653,11 +746,10 @@ final class InlinePageView: NSView, @preconcurrency NSTextInputClient {
             return
         }
         let adjacent = adjacentBoundary(forward: forward)
-        if adjacent == head, !extending, let block,
-           let next = (forward ? lines.indices.first { lines[$0].block > block }
-                              : lines.indices.last { lines[$0].block < block }) {
-            let line = lines[next]
-            activate(line.block, atByte: forward ? line.start : line.end, line: next, extending: false)
+        if adjacent == head, !extending, let activeTarget,
+           let index = textOrder.firstIndex(of: activeTarget),
+           textOrder.indices.contains(index + (forward ? 1 : -1)) {
+            activateEdge(of: textOrder[index + (forward ? 1 : -1)], end: !forward)
         } else {
             setHead(adjacent, extending: extending)
         }
@@ -666,13 +758,27 @@ final class InlinePageView: NSView, @preconcurrency NSTextInputClient {
     private func moveVertically(by direction: Int, extending: Bool) {
         unmarkText()
         guard let byte = byteOffset(head, in: committedText), let current = lineIndex(at: byte) else { return }
-        let next = current + direction
-        guard lines.indices.contains(next) else { return }
-        let x = verticalX ?? lines[current].caret(at: byte).minX
+        let currentLine = lines[current]
+        let x = verticalX ?? currentLine.caret(at: byte).minX
+        let y = rectOnDocument(currentLine.rect, page: currentLine.page).midY
+        var closest: (index: Int, dy: CGFloat, dx: CGFloat)?
+        for index in lines.indices {
+            let candidate = lines[index]
+            if extending && candidate.target != activeTarget { continue }
+            if case .cell(let table, _, let column) = currentLine.target,
+               case .cell(let otherTable, _, let otherColumn) = candidate.target,
+               otherTable == table && otherColumn != column { continue }
+            let dy = (rectOnDocument(candidate.rect, page: candidate.page).midY - y) * CGFloat(direction)
+            guard dy > 0 else { continue }
+            let dx = max(candidate.rect.minX - x, x - candidate.rect.maxX, 0)
+            if let closest, dy > closest.dy || (dy == closest.dy && dx >= closest.dx) { continue }
+            closest = (index, dy, dx)
+        }
+        guard let next = closest?.index else { return }
         let line = lines[next]
         let target = line.byte(at: x)
-        if line.block != block {
-            if !extending { activate(line.block, atByte: target, line: next, extending: false) }
+        if line.target != activeTarget {
+            if !extending { activate(line.target, atByte: target, line: next, extending: false) }
         } else if let index = utf16Offset(target, in: committedText) {
             setHead(nearestBoundary(index), extending: extending, line: next, keepColumn: true)
         }

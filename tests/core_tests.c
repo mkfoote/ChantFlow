@@ -258,12 +258,69 @@ static void test_inline_edit_offsets_and_preview(void) {
     cw_document_destroy(document);
 }
 
+static void test_inline_cell_wrap_and_continuation(void) {
+    CWDocument *document = cw_document_create();
+    CWPageSetup setup = {160, 100, 10, 10, 10, 10};
+    cw_document_set_page_setup(document, setup);
+    size_t table = cw_document_append_table(document, 2, 2, NULL);
+    CWTextStyle style = cw_text_style_default();
+    style.bold = 1;
+    CWColor fill = {220, 235, 250, 255};
+    assert(cw_table_set_cell(document, table, 0, 0, "Header", style, fill));
+    assert(cw_table_set_header_rows(document, table, 1));
+    assert(cw_table_set_cell(document, table, 1, 0, "Café", style, fill));
+    assert(cw_table_set_cell(document, table, 1, 1, "Other", style, fill));
+
+    CWTextTarget target = {CW_ITEM_TABLE_CELL, (uint32_t)table, 1, 0};
+    CWTextEdit *edit = cw_text_edit_begin(document, target);
+    const char *inserted = " 🦋 across cells\nSecond\nThird\nFourth\nFifth\n";
+    const char *expected = "Café 🦋 across cells\nSecond\nThird\nFourth\nFifth\n";
+    assert(edit && cw_text_edit_replace(edit, strlen("Café"), 0, inserted));
+    CWLayout *layout = cw_text_edit_commit(edit);
+    assert(layout && cw_layout_page_count(layout) > 1);
+    cw_text_edit_destroy(edit);
+
+    size_t last_end = 0, fragments = 0, headers = 0;
+    int started_on_first_page = 0;
+    for (size_t page = 0; page < cw_layout_page_count(layout); ++page) {
+        for (size_t index = 0; index < cw_layout_item_count(layout, page); ++index) {
+            const CWLayoutItem *item = cw_layout_item(layout, page, index);
+            assert(item->y + item->height <= setup.height - setup.margin_bottom);
+            if (item->row == 0 && item->column == 0) ++headers;
+            if (item->row != 1 || item->column != 0) continue;
+            if (page == 0) started_on_first_page = 1;
+            ++fragments;
+            assert(item->cell_line_count > 0 && item->style.bold && item->fill.b == fill.b);
+            CWTextTarget hit;
+            assert(cw_layout_text_target_at(layout, page, item->x + 1, item->y + 1, &hit));
+            assert(hit.type == target.type && hit.block_index == target.block_index &&
+                   hit.row == target.row && hit.column == target.column);
+            for (size_t line = 0; line < item->cell_line_count; ++line) {
+                CWCellLine span = item->cell_lines[line];
+                assert(span.width <= item->width - 2.0f * CW_CELL_PADDING_X);
+                assert(span.offset == last_end ||
+                      (expected[last_end] == '\n' && span.offset == last_end + 1));
+                assert(memcmp(item->text + (span.offset - item->text_offset),
+                              expected + span.offset, span.length) == 0);
+                last_end = span.offset + span.length;
+            }
+        }
+    }
+    assert(started_on_first_page && fragments > 1 && headers > 1 && last_end == strlen(expected));
+    edit = cw_text_edit_begin(document, target);
+    assert(edit && strcmp(cw_text_edit_text(edit), expected) == 0);
+    cw_text_edit_destroy(edit);
+    cw_layout_destroy(layout);
+    cw_document_destroy(document);
+}
+
 int main(void) {
     test_rich_document_layout();
     test_editing_and_pagination();
     test_page_text_edit_round_trip();
     test_measured_text_reflows_on_apply();
     test_inline_edit_offsets_and_preview();
+    test_inline_cell_wrap_and_continuation();
     puts("cword_core_tests: all tests passed");
     return 0;
 }

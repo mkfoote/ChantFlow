@@ -47,6 +47,20 @@ struct CWordMacApp: App {
     }
 }
 
+enum EditorTextTarget: Hashable {
+    case paragraph(UInt32)
+    case cell(table: UInt32, row: UInt32, column: UInt32)
+
+    var address: CWTextTarget {
+        switch self {
+        case .paragraph(let block):
+            CWTextTarget(type: CW_ITEM_TEXT, block_index: block, row: 0, column: 0)
+        case .cell(let table, let row, let column):
+            CWTextTarget(type: CW_ITEM_TABLE_CELL, block_index: table, row: row, column: column)
+        }
+    }
+}
+
 @MainActor
 final class EditorEngine: ObservableObject {
     nonisolated(unsafe) private let document: OpaquePointer
@@ -92,18 +106,8 @@ final class EditorEngine: ObservableObject {
         return pointer.pointee
     }
 
-    func beginCellEdit(page: Int, at point: CGPoint) -> DocumentTextEdit? {
-        var target = CWTextTarget()
-        guard let layout,
-              cw_layout_text_target_at(layout, page, Float(point.x), Float(point.y), &target) != 0,
-              target.type == CW_ITEM_TABLE_CELL,
-              let edit = cw_text_edit_begin(document, target) else { return nil }
-        return DocumentTextEdit(edit)
-    }
-
-    func beginParagraphEdit(_ block: UInt32) -> DocumentTextEdit? {
-        let target = CWTextTarget(type: CW_ITEM_TEXT, block_index: block, row: 0, column: 0)
-        return cw_text_edit_begin(document, target).map(DocumentTextEdit.init)
+    func beginEdit(_ target: EditorTextTarget) -> DocumentTextEdit? {
+        cw_text_edit_begin(document, target.address).map(DocumentTextEdit.init)
     }
 
     func showPreview(_ edit: DocumentTextEdit) -> Bool {
@@ -234,7 +238,7 @@ final class EditorEngine: ObservableObject {
     }
 }
 
-final class DocumentTextEdit: Identifiable {
+final class DocumentTextEdit {
     let handle: OpaquePointer
 
     init(_ handle: OpaquePointer) {
@@ -247,11 +251,6 @@ final class DocumentTextEdit: Identifiable {
         cw_text_edit_text(handle).map { String(cString: $0) } ?? ""
     }
 
-    func update(_ text: String) -> Bool {
-        guard !text.utf8.contains(0) else { return false }
-        return text.withCString { cw_text_edit_update(handle, $0) != 0 }
-    }
-
     func replace(_ bytes: Range<Int>, with text: String) -> Bool {
         guard !text.utf8.contains(0) else { return false }
         return text.withCString { cw_text_edit_replace(handle, bytes.lowerBound, bytes.count, $0) != 0 }
@@ -260,13 +259,12 @@ final class DocumentTextEdit: Identifiable {
 
 struct EditorView: View {
     @StateObject private var engine = EditorEngine()
-    @State private var edit: DocumentTextEdit?
 
     var body: some View {
         VStack(spacing: 0) {
             formattingBar
             Divider()
-            PaginatedEditor(engine: engine) { edit = $0 }
+            PaginatedEditor(engine: engine)
             Divider()
             HStack {
                 Text("\(engine.pageCount) \(engine.pageCount == 1 ? "page" : "pages")")
@@ -277,9 +275,6 @@ struct EditorView: View {
             .foregroundStyle(.secondary)
             .padding(.horizontal, 14)
             .frame(height: 28)
-        }
-        .sheet(item: $edit) { session in
-            TextEditSheet(edit: session) { engine.apply(session) }
         }
     }
 
@@ -302,48 +297,5 @@ struct EditorView: View {
         .buttonStyle(.bordered)
         .controlSize(.small)
         .padding(10)
-    }
-}
-
-private struct TextEditSheet: View {
-    @Environment(\.dismiss) private var dismiss
-    @FocusState private var textFocused: Bool
-    @State private var text: String
-    @State private var failed = false
-    let edit: DocumentTextEdit
-    let apply: () -> Bool
-
-    init(edit: DocumentTextEdit, apply: @escaping () -> Bool) {
-        self.edit = edit
-        self.apply = apply
-        _text = State(initialValue: edit.text)
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Edit Table Cell")
-                .font(.headline)
-            TextEditor(text: $text)
-                .focused($textFocused)
-                .accessibilityLabel("Cell text")
-                .border(.quaternary)
-                .onChange(of: text) { _, value in failed = !edit.update(value) }
-            if failed {
-                Text("Couldn’t apply the text. Check the input and try again.")
-                    .foregroundStyle(.red)
-            }
-            HStack {
-                Spacer()
-                Button("Cancel", role: .cancel) { dismiss() }
-                Button("Apply") {
-                    if edit.update(text) && apply() { dismiss() }
-                    else { failed = true }
-                }
-                .keyboardShortcut(.return, modifiers: [.command])
-            }
-        }
-        .padding(20)
-        .frame(width: 480, height: 300)
-        .onAppear { textFocused = true }
     }
 }

@@ -8,9 +8,9 @@ This first milestone is a buildable vertical slice. It already models and lays o
 runs, font families and sizes, bold/italic/underline, foreground/background colors, images, tables,
 page sizes, margins, paragraph spacing, alignment, table header repetition, and multi-page flow.
 Both desktop frontends render immutable page snapshots from the C engine. On macOS, click a
-paragraph to place the caret and type directly on the page. Typing, pasting, and deleting reflow
-the document as you edit. Use Paragraph to add a blank paragraph at the end of the document.
-Double-click a table cell to edit it in a sheet.
+paragraph or table cell to place the caret and type directly on the page. Typing, pasting, and
+deleting reflow the document as you edit. Tab and Shift-Tab move between cells in a table.
+Use Paragraph to add a blank paragraph at the end of the document.
 
 ## Repository layout
 

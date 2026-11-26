@@ -809,40 +809,109 @@ static int layout_image(CWLayout *layout, const CWImage *image, uint32_t block_i
     return item->resource != NULL;
 }
 
-static float cell_row_height(const CWLayout *layout, const CWTable *table, size_t row,
-                             const float *widths) {
-    size_t column;
-    float height = 26.0f;
-    for (column = 0; column < table->columns; ++column) {
-        const CWCell *cell = &table->cells[row * table->columns + column];
-        float usable = widths[column] - 12.0f;
-        const char *line = cell->text;
-        size_t lines = 0;
-        for (;;) {
-            size_t length = strcspn(line, "\n");
-            float width = text_width(layout, line, length, &cell->style);
-            lines += usable > 1.0f ? (size_t)(width / usable) + 1 : 1;
-            line += length;
-            if (*line == '\0') break;
-            ++line;
+typedef struct {
+    CWCellLine *lines;
+    size_t count;
+    size_t capacity;
+} CWCellLayout;
+
+typedef struct {
+    size_t lines;
+    float line_height;
+} CWRowLayout;
+
+static int cell_space(char character) {
+    return character == ' ' || character == '\t';
+}
+
+/* Preserve whitespace and hard breaks in the source ranges. A word longer
+   than a cell falls back to a break at a UTF-8 character boundary. */
+static size_t cell_line_end(const CWLayout *layout, const CWCell *cell,
+                            size_t start, size_t end, float available) {
+    const char *text = cell->text;
+    size_t cursor = start;
+    while (cursor < end) {
+        int spaces = cell_space(text[cursor]);
+        size_t next = cursor;
+        do { next = utf8_next(text, next, end); }
+        while (next < end && cell_space(text[next]) == spaces);
+        if (text_width(layout, text + start, next - start, &cell->style) > available) {
+            if (cursor > start) return spaces ? next : cursor;
+            size_t fitting = utf8_next(text, cursor, next);
+            while (fitting < next) {
+                size_t candidate = utf8_next(text, fitting, next);
+                if (text_width(layout, text + start, candidate - start, &cell->style) > available)
+                    break;
+                fitting = candidate;
+            }
+            return fitting;
         }
-        float candidate = (float)lines * cell->style.font_size * 1.25f + 10.0f;
-        if (candidate > height) height = candidate;
+        cursor = next;
     }
-    return height;
+    return end;
+}
+
+static int wrap_cell(const CWLayout *layout, const CWCell *cell, float width, CWCellLayout *result) {
+    float available = width - 2.0f * CW_CELL_PADDING_X;
+    if (available < 1.0f) available = 1.0f;
+    size_t start = 0;
+    for (;;) {
+        size_t hard_end = start + strcspn(cell->text + start, "\n");
+        do {
+            size_t end = cell_line_end(layout, cell, start, hard_end, available);
+            if (result->count == result->capacity) {
+                size_t capacity = result->capacity ? result->capacity * 2 : 4;
+                CWCellLine *lines = (CWCellLine *)realloc(result->lines, capacity * sizeof(*lines));
+                if (!lines) return 0;
+                result->lines = lines;
+                result->capacity = capacity;
+            }
+            float advance = text_width(layout, cell->text + start, end - start, &cell->style);
+            result->lines[result->count++] = (CWCellLine){start, end - start,
+                                                         advance < available ? advance : available};
+            start = end;
+        } while (start < hard_end);
+        if (!cell->text[start]) return 1;
+        ++start;
+    }
+}
+
+static float table_row_height(CWRowLayout row, size_t line_count) {
+    float height = (float)line_count * row.line_height + 2.0f * CW_CELL_PADDING_Y;
+    return height > 26.0f ? height : 26.0f;
 }
 
 static int add_table_row(CWLayout *layout, const CWTable *table, uint32_t block_index,
-                         size_t row, size_t page_index, float y, const float *widths, float height) {
+                         size_t row, size_t page_index, float y, const float *widths,
+                         const CWCellLayout *cells, CWRowLayout geometry, size_t start, size_t count) {
     size_t column;
     float x = layout->page.margin_left;
+    float height = table_row_height(geometry, count);
     for (column = 0; column < table->columns; ++column) {
-        const CWCell *cell = &table->cells[row * table->columns + column];
+        size_t index = row * table->columns + column;
+        const CWCell *cell = &table->cells[index];
+        const CWCellLayout *wrap = &cells[index];
         CWLayoutItem *item = layout_add_item(layout, page_index);
         if (!item) return 0;
         item->type = CW_ITEM_TABLE_CELL;
         item->x = x; item->y = y; item->width = widths[column]; item->height = height;
-        item->text = cw_strdup(cell->text);
+        item->cell_line_height = geometry.line_height;
+        if (start < wrap->count) {
+            size_t remaining = wrap->count - start;
+            size_t length = count < remaining ? count : remaining;
+            const CWCellLine *first = &wrap->lines[start];
+            const CWCellLine *last = &first[length - 1];
+            CWCellLine *copy = (CWCellLine *)malloc(length * sizeof(*copy));
+            if (!copy) return 0;
+            memcpy(copy, first, length * sizeof(*copy));
+            item->cell_lines = copy;
+            item->cell_line_count = length;
+            item->text_offset = first->offset;
+            item->text = cw_strndup(cell->text + first->offset, last->offset + last->length - first->offset);
+        } else {
+            item->text_offset = strlen(cell->text);
+            item->text = cw_strdup("");
+        }
         item->style = style_copy(cell->style);
         item->fill = cell->fill;
         item->block_index = block_index;
@@ -857,36 +926,75 @@ static int layout_table(CWLayout *layout, const CWTable *table, uint32_t block_i
                         size_t *page_index, float *cursor_y) {
     float available = layout->page.width - layout->page.margin_left - layout->page.margin_right;
     float bottom = layout->page.height - layout->page.margin_bottom;
+    float top = layout->page.margin_top;
     float sum = 0.0f;
     float *widths = (float *)calloc(table->columns, sizeof(float));
+    size_t cell_count = table->rows * table->columns;
+    CWCellLayout *cells = (CWCellLayout *)calloc(cell_count, sizeof(*cells));
+    CWRowLayout *rows = (CWRowLayout *)calloc(table->rows, sizeof(*rows));
     size_t row, column;
-    if (!widths) return 0;
-    for (column = 0; column < table->columns; ++column) sum += table->column_widths[column];
-    if (sum <= 0.0f) sum = (float)table->columns;
+    int success = 0;
+    if (!widths || !cells || !rows) goto done;
     for (column = 0; column < table->columns; ++column) {
-        float weight = table->column_widths[column] > 0.0f ? table->column_widths[column] : 1.0f;
-        widths[column] = available * weight / sum;
+        widths[column] = table->column_widths[column] > 0.0f ? table->column_widths[column] : 1.0f;
+        sum += widths[column];
     }
+    for (column = 0; column < table->columns; ++column) widths[column] *= available / sum;
+    float header_height = 0.0f;
     for (row = 0; row < table->rows; ++row) {
-        float height = cell_row_height(layout, table, row, widths);
-        if (*cursor_y + height > bottom && *cursor_y > layout->page.margin_top) {
-            size_t header;
-            if (!layout_add_page(layout)) { free(widths); return 0; }
-            ++*page_index; *cursor_y = layout->page.margin_top;
-            for (header = 0; header < table->header_rows && header < row; ++header) {
-                float header_height = cell_row_height(layout, table, header, widths);
-                if (!add_table_row(layout, table, block_index, header, *page_index,
-                                   *cursor_y, widths, header_height)) { free(widths); return 0; }
-                *cursor_y += header_height;
-            }
+        rows[row].line_height = 15.0f;
+        for (column = 0; column < table->columns; ++column) {
+            size_t index = row * table->columns + column;
+            if (!wrap_cell(layout, &table->cells[index], widths[column], &cells[index])) goto done;
+            if (cells[index].count > rows[row].lines) rows[row].lines = cells[index].count;
+            float height = table->cells[index].style.font_size * 1.25f;
+            if (height > rows[row].line_height) rows[row].line_height = height;
         }
-        if (!add_table_row(layout, table, block_index, row, *page_index,
-                           *cursor_y, widths, height)) { free(widths); return 0; }
-        *cursor_y += height;
+        if (row < table->header_rows) header_height += table_row_height(rows[row], rows[row].lines);
+    }
+
+    for (row = 0; row < table->rows; ++row) {
+        CWRowLayout geometry = rows[row];
+        size_t start = 0;
+        while (start < geometry.lines) {
+            size_t count = geometry.lines - start;
+            float desired = table_row_height(geometry, count);
+            float minimum = table_row_height(geometry, 1);
+            float available_height = bottom - *cursor_y;
+            int can_split_here = desired > bottom - top && available_height >= minimum;
+            if (desired > available_height && *cursor_y > top && !can_split_here) {
+                if (!layout_add_page(layout)) goto done;
+                ++*page_index; *cursor_y = top;
+                float needed = desired <= bottom - top ? desired : minimum;
+                if (row >= table->header_rows && header_height + needed <= bottom - top) {
+                    for (size_t header = 0; header < table->header_rows; ++header) {
+                        if (!add_table_row(layout, table, block_index, header, *page_index, *cursor_y,
+                                           widths, cells, rows[header], 0, rows[header].lines)) goto done;
+                        *cursor_y += table_row_height(rows[header], rows[header].lines);
+                    }
+                }
+            }
+            if (desired > bottom - *cursor_y) {
+                float room = bottom - *cursor_y - 2.0f * CW_CELL_PADDING_Y;
+                size_t fitting = room >= geometry.line_height ? (size_t)(room / geometry.line_height) : 1;
+                if (fitting < count) count = fitting;
+            }
+            if (!add_table_row(layout, table, block_index, row, *page_index, *cursor_y,
+                               widths, cells, geometry, start, count)) goto done;
+            *cursor_y += table_row_height(geometry, count);
+            start += count;
+        }
     }
     *cursor_y += 10.0f;
+    success = 1;
+done:
+    if (cells) {
+        for (size_t index = 0; index < cell_count; ++index) free(cells[index].lines);
+    }
+    free(cells);
+    free(rows);
     free(widths);
-    return 1;
+    return success;
 }
 
 CWLayout *cw_document_layout(const CWDocument *document) {
@@ -926,6 +1034,7 @@ void cw_layout_destroy(CWLayout *layout) {
             CWLayoutItem *item = &page->items[item_index];
             free((void *)item->text);
             free((void *)item->resource);
+            free((void *)item->cell_lines);
             style_dispose(&item->style);
         }
         free(page->items);
