@@ -1,5 +1,8 @@
 #include "cword/cword.h"
 
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -95,9 +98,172 @@ static void test_editing_and_pagination(void) {
     cw_document_destroy(document);
 }
 
+static void test_page_text_edit_round_trip(void) {
+    CWDocument *document = cw_document_create();
+    CWTextStyle normal = cw_text_style_default();
+    CWTextStyle emphasis = normal;
+    emphasis.bold = 1;
+    emphasis.foreground = (CWColor){140, 30, 60, 255};
+    CWPageSetup setup = {190.0f, 115.0f, 10, 10, 10, 10};
+    cw_document_set_page_setup(document, setup);
+    size_t paragraph = cw_document_append_paragraph(document, CW_ALIGN_LEFT, 0, 0);
+    assert(cw_paragraph_append_text(document, paragraph, "Cafe", normal));
+    assert(cw_paragraph_append_text(document, paragraph, " RÉSUMÉ ", emphasis));
+    assert(cw_paragraph_append_text(document, paragraph, "🦊", normal));
+    size_t table = cw_document_append_table(document, 12, 2, NULL);
+    CWColor header_fill = {220, 230, 245, 255};
+    assert(cw_table_set_header_rows(document, table, 1));
+    assert(cw_table_set_cell(document, table, 0, 0, "Header", emphasis, header_fill));
+
+    CWLayout *before = cw_document_layout(document);
+    assert(before);
+    const CWLayoutItem *first = cw_layout_item(before, 0, 0);
+    assert(first && strcmp(first->text, "Cafe") == 0);
+    CWTextTarget target;
+    assert(!cw_layout_text_target_at(before, 0, 0, 0, &target));
+    assert(cw_layout_text_target_at(before, 0, first->x + 1, first->y + 1, &target));
+    assert(target.type == CW_ITEM_TEXT && target.block_index == paragraph);
+    CWTextEdit *edit = cw_text_edit_begin(document, target);
+    assert(edit && strcmp(cw_text_edit_text(edit), "Cafe RÉSUMÉ 🦊") == 0);
+    assert(cw_text_edit_update(edit, "Café RÉSUMÉ 🦊"));
+    cw_text_edit_destroy(edit);
+    edit = cw_text_edit_begin(document, target);
+    assert(edit && strcmp(cw_text_edit_text(edit), "Cafe RÉSUMÉ 🦊") == 0);
+    assert(cw_text_edit_update(edit, "Café RÉSUMÉ 🦊"));
+    assert(cw_text_edit_update(edit, "Café RÉSUMÉ 🦋\nOne\nTwo\nThree\nFour\nFive\nSix\nSeven"));
+    CWLayout *after = cw_text_edit_commit(edit);
+    assert(after && cw_layout_page_count(after) > cw_layout_page_count(before));
+    assert(!cw_text_edit_commit(edit));
+    assert(strcmp(first->text, "Cafe") == 0);
+    cw_text_edit_destroy(edit);
+
+    int found_emphasis = 0;
+    int found_butterfly = 0;
+    int found_last_line = 0;
+    for (size_t page = 0; page < cw_layout_page_count(after); ++page) {
+        for (size_t index = 0; index < cw_layout_item_count(after, page); ++index) {
+            const CWLayoutItem *item = cw_layout_item(after, page, index);
+            if (item->type != CW_ITEM_TEXT) continue;
+            if (strcmp(item->text, "RÉSUMÉ") == 0) {
+                assert(item->style.bold && item->style.foreground.r == 140);
+                found_emphasis = 1;
+            }
+            if (strcmp(item->text, "🦋") == 0) {
+                assert(!item->style.bold);
+                found_butterfly = 1;
+            }
+            if (strcmp(item->text, "Seven") == 0) {
+                assert(page > 0);
+                assert(cw_layout_text_target_at(after, page, item->x + 1, item->y + 1, &target));
+                assert(target.block_index == paragraph);
+                found_last_line = 1;
+            }
+        }
+    }
+    assert(found_emphasis && found_butterfly && found_last_line);
+
+    edit = cw_text_edit_begin(document, target);
+    assert(edit && cw_text_edit_update(edit, ""));
+    CWLayout *cleared = cw_text_edit_commit(edit);
+    assert(cleared);
+    cw_text_edit_destroy(edit);
+    first = cw_layout_item(cleared, 0, 0);
+    assert(first && !*first->text && first->width > 0);
+    assert(cw_layout_text_target_at(cleared, 0, first->x + 1, first->y + 1, &target));
+    assert(target.type == CW_ITEM_TEXT && target.block_index == paragraph);
+
+    const CWLayoutItem *repeated = cw_layout_item(cleared, 1, 0);
+    assert(repeated && repeated->type == CW_ITEM_TABLE_CELL && repeated->row == 0);
+    assert(cw_layout_text_target_at(cleared, 1, repeated->x + 1, repeated->y + 1, &target));
+    assert(target.type == CW_ITEM_TABLE_CELL && target.block_index == table && target.row == 0);
+    edit = cw_text_edit_begin(document, target);
+    assert(edit && strcmp(cw_text_edit_text(edit), "Header") == 0);
+    assert(cw_text_edit_update(edit, "Updated\nHeader"));
+    CWLayout *updated = cw_text_edit_commit(edit);
+    assert(updated);
+    cw_text_edit_destroy(edit);
+    size_t copies = 0;
+    for (size_t page = 0; page < cw_layout_page_count(updated); ++page) {
+        for (size_t index = 0; index < cw_layout_item_count(updated, page); ++index) {
+            const CWLayoutItem *item = cw_layout_item(updated, page, index);
+            if (item->type != CW_ITEM_TABLE_CELL || item->row != 0 || item->column != 0) continue;
+            assert(strcmp(item->text, "Updated\nHeader") == 0);
+            assert(item->style.bold && item->fill.b == header_fill.b && item->height > repeated->height);
+            ++copies;
+        }
+    }
+    assert(copies > 1);
+    cw_layout_destroy(updated);
+    cw_layout_destroy(cleared);
+    cw_layout_destroy(after);
+    cw_layout_destroy(before);
+    cw_document_destroy(document);
+}
+
+static float measure_wide_text(const char *text, size_t length, const CWTextStyle *style) {
+    (void)style;
+    return length > 0 && text[0] == 'M' ? (float)length * 25.0f : -1.0f;
+}
+
+static void test_measured_text_reflows_on_apply(void) {
+    CWDocument *document = cw_document_create();
+    CWPageSetup setup = {120, 80, 10, 10, 10, 10};
+    cw_document_set_page_setup(document, setup);
+    cw_document_set_text_measurer(document, measure_wide_text);
+    size_t paragraph = cw_document_append_paragraph(document, CW_ALIGN_LEFT, 0, 0);
+    assert(cw_paragraph_append_text(document, paragraph, "MMM", cw_text_style_default()));
+    CWTextTarget target = {CW_ITEM_TEXT, (uint32_t)paragraph, 0, 0};
+    CWTextEdit *edit = cw_text_edit_begin(document, target);
+    assert(edit && cw_text_edit_update(edit, "MMM MMM"));
+    CWLayout *layout = cw_text_edit_commit(edit);
+    assert(layout);
+    const CWLayoutItem *first = cw_layout_item(layout, 0, 0);
+    const CWLayoutItem *second = cw_layout_item(layout, 0, 2);
+    assert(first && second && first->width == 75.0f && second->width == 75.0f);
+    assert(first->x == second->x && first->y < second->y);
+    assert(cw_layout_text_target_at(layout, 0, second->x + 74, second->y + 1, &target));
+    assert(target.block_index == paragraph);
+    cw_layout_destroy(layout);
+    cw_text_edit_destroy(edit);
+    cw_document_destroy(document);
+}
+
+static void test_inline_edit_offsets_and_preview(void) {
+    CWDocument *document = cw_document_create();
+    size_t block = cw_document_append_paragraph(document, CW_ALIGN_LEFT, 0, 0);
+    CWTextStyle style = cw_text_style_default();
+    assert(cw_paragraph_append_text(document, block, " é", style));
+    style.bold = 1;
+    assert(cw_paragraph_append_text(document, block, "é\n", style));
+    CWTextTarget target = {CW_ITEM_TEXT, (uint32_t)block, 0, 0};
+    CWTextEdit *edit = cw_text_edit_begin(document, target);
+    assert(edit && !cw_text_edit_replace(edit, 2, 1, ""));
+    assert(cw_text_edit_replace(edit, 3, 2, "🦊"));
+    CWLayout *preview = cw_text_edit_preview(edit);
+    assert(preview && strcmp(cw_text_edit_text(edit), " é🦊\n") == 0);
+    const CWLayoutItem *leading = cw_layout_item(preview, 0, 0);
+    const CWLayoutItem *first = cw_layout_item(preview, 0, 1);
+    const CWLayoutItem *second = cw_layout_item(preview, 0, 2);
+    const CWLayoutItem *blank = cw_layout_item(preview, 0, 3);
+    assert(leading && first && second && blank);
+    assert(leading->text_offset == 0 && strcmp(leading->text, " ") == 0 && leading->width > 0);
+    assert(first->text_offset == 1 && strcmp(first->text, "é") == 0 && !first->style.bold);
+    assert(second->text_offset == 3 && strcmp(second->text, "🦊") == 0 && second->style.bold);
+    assert(blank->text_offset == 8 && !*blank->text && blank->y > second->y);
+    cw_layout_destroy(preview);
+    cw_text_edit_destroy(edit);
+    edit = cw_text_edit_begin(document, target);
+    assert(edit && strcmp(cw_text_edit_text(edit), " éé\n") == 0);
+    cw_text_edit_destroy(edit);
+    cw_document_destroy(document);
+}
+
 int main(void) {
     test_rich_document_layout();
     test_editing_and_pagination();
+    test_page_text_edit_round_trip();
+    test_measured_text_reflows_on_apply();
+    test_inline_edit_offsets_and_preview();
     puts("cword_core_tests: all tests passed");
     return 0;
 }

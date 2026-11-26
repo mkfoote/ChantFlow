@@ -20,6 +20,7 @@ extern "C" {
 
 typedef struct CWDocument CWDocument;
 typedef struct CWLayout CWLayout;
+typedef struct CWTextEdit CWTextEdit;
 
 typedef struct {
     uint8_t r, g, b, a;
@@ -41,6 +42,10 @@ typedef struct {
     CWColor foreground;
     CWColor background;
 } CWTextStyle;
+
+/* Measure a UTF-8 span in points. Return a negative value to use the core fallback.
+   The span isn't necessarily NUL-terminated. */
+typedef float (*CWMeasureText)(const char *utf8, size_t byte_count, const CWTextStyle *style);
 
 typedef struct {
     float width;
@@ -67,7 +72,15 @@ typedef struct {
     uint32_t block_index;
     uint32_t row;
     uint32_t column;
+    size_t text_offset; /* For CW_ITEM_TEXT, UTF-8 byte offset in the paragraph. */
 } CWLayoutItem;
+
+typedef struct {
+    CWLayoutItemType type;
+    uint32_t block_index;
+    uint32_t row;
+    uint32_t column;
+} CWTextTarget;
 
 CWORD_API CWTextStyle cw_text_style_default(void);
 CWORD_API CWPageSetup cw_page_setup_letter(void);
@@ -76,6 +89,7 @@ CWORD_API CWPageSetup cw_page_setup_a4(void);
 CWORD_API CWDocument *cw_document_create(void);
 CWORD_API void cw_document_destroy(CWDocument *document);
 CWORD_API void cw_document_set_page_setup(CWDocument *document, CWPageSetup setup);
+CWORD_API void cw_document_set_text_measurer(CWDocument *document, CWMeasureText measure_text);
 CWORD_API CWPageSetup cw_document_page_setup(const CWDocument *document);
 CWORD_API size_t cw_document_block_count(const CWDocument *document);
 
@@ -105,6 +119,26 @@ CWORD_API CWPageSetup cw_layout_page_setup(const CWLayout *layout);
 CWORD_API size_t cw_layout_item_count(const CWLayout *layout, size_t page_index);
 CWORD_API const CWLayoutItem *cw_layout_item(const CWLayout *layout, size_t page_index,
                                               size_t item_index);
+CWORD_API int cw_layout_text_target_at(const CWLayout *layout, size_t page_index,
+                                       float x, float y, CWTextTarget *target);
+
+/* One staged edit at a time. Keep the document alive and unchanged until the
+   edit is committed or destroyed. Destroying an edit discards uncommitted changes. */
+CWORD_API CWTextEdit *cw_text_edit_begin(CWDocument *document, CWTextTarget target);
+CWORD_API void cw_text_edit_destroy(CWTextEdit *edit);
+/* The returned string is borrowed until the next update or destruction. */
+CWORD_API const char *cw_text_edit_text(const CWTextEdit *edit);
+/* Updates a single changed span between the common UTF-8 prefix and suffix.
+   Unchanged runs retain their style and inserted text inherits nearby formatting. */
+CWORD_API int cw_text_edit_update(CWTextEdit *edit, const char *utf8);
+/* Replace an exact UTF-8 byte range at character boundaries. */
+CWORD_API int cw_text_edit_replace(CWTextEdit *edit, size_t offset, size_t length,
+                                    const char *utf8);
+/* Returns an owned layout of the staged edit without changing the document. */
+CWORD_API CWLayout *cw_text_edit_preview(CWTextEdit *edit);
+/* On success returns an owned snapshot and closes the edit to further changes.
+   On failure the document and staged edit remain unchanged. */
+CWORD_API CWLayout *cw_text_edit_commit(CWTextEdit *edit);
 
 #ifdef __cplusplus
 }

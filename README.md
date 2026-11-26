@@ -7,8 +7,10 @@ Linux.
 This first milestone is a buildable vertical slice. It already models and lays out rich UTF-8 text
 runs, font families and sizes, bold/italic/underline, foreground/background colors, images, tables,
 page sizes, margins, paragraph spacing, alignment, table header repetition, and multi-page flow.
-Both desktop frontends render the immutable page snapshots produced by the C engine and can append
-styled paragraphs, tables, and images.
+Both desktop frontends render immutable page snapshots from the C engine. On macOS, click a
+paragraph to place the caret and type directly on the page. Typing, pasting, and deleting reflow
+the document as you edit. Use Paragraph to add a blank paragraph at the end of the document.
+Double-click a table cell to edit it in a sheet.
 
 ## Repository layout
 
@@ -56,7 +58,7 @@ executable before distributing it.
 ## Current boundary
 
 The project is an extensible editor core, not yet a production replacement for Word or Pages.
-The next engineering layers should be glyph shaping and platform font-metric callbacks, selection
-and caret hit-testing, undo/redo transactions, document persistence/import/export, headers and
+The next engineering layers should be cross-paragraph editing and selection, undo/redo
+transactions, document persistence/import/export, headers and
 footers, printing/PDF export, accessibility, and recovery/autosave. The C ABI is intentionally
 opaque so those capabilities can be added without coupling them to a specific frontend toolkit.

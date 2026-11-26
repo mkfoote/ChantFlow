@@ -1,6 +1,37 @@
 import SwiftUI
 import AppKit
+import CoreText
 import CWordCore
+
+func documentFont(_ style: CWTextStyle) -> CTFont {
+    let size = CGFloat(style.font_size)
+    let family = style.font_family.map { String(cString: $0) } ?? "sans-serif"
+    let base: CTFont
+    switch family {
+    case "sans-serif":
+        base = CTFontCreateUIFontForLanguage(.system, size, nil)
+            ?? CTFontCreateWithName("Helvetica" as CFString, size, nil)
+    case "serif":
+        base = CTFontCreateWithName("Times New Roman" as CFString, size, nil)
+    case "monospace":
+        base = CTFontCreateWithName("Menlo" as CFString, size, nil)
+    default:
+        base = CTFontCreateWithName(family as CFString, size, nil)
+    }
+    var traits: CTFontSymbolicTraits = []
+    if style.bold != 0 { traits.insert(.traitBold) }
+    if style.italic != 0 { traits.insert(.traitItalic) }
+    guard !traits.isEmpty else { return base }
+    return CTFontCreateCopyWithSymbolicTraits(base, size, nil, traits, traits) ?? base
+}
+private let measureDocumentText: CWMeasureText = { text, length, style in
+    guard let text, let style else { return -1 }
+    let bytes = UnsafeRawBufferPointer(start: text, count: length)
+    let string = String(decoding: bytes, as: UTF8.self)
+    let attributes = [NSAttributedString.Key(kCTFontAttributeName as String): documentFont(style.pointee)]
+    let line = CTLineCreateWithAttributedString(NSAttributedString(string: string, attributes: attributes))
+    return Float(CTLineGetTypographicBounds(line, nil, nil, nil))
+}
 
 @main
 struct CWordMacApp: App {
@@ -18,59 +49,97 @@ struct CWordMacApp: App {
 
 @MainActor
 final class EditorEngine: ObservableObject {
-    nonisolated(unsafe) let document: OpaquePointer
-    nonisolated(unsafe) private(set) var layout: OpaquePointer?
+    nonisolated(unsafe) private let document: OpaquePointer
+    nonisolated(unsafe) private var layout: OpaquePointer?
+    nonisolated(unsafe) private var preview: OpaquePointer?
     @Published private(set) var revision = 0
-    @Published var draft = "Write something beautiful…"
+    @Published private(set) var requestedParagraph: UInt32?
     @Published var bold = false
     @Published var selectedColor = Color(red: 0.12, green: 0.12, blue: 0.14)
 
     init() {
         guard let document = cw_document_create() else { fatalError("Unable to create document") }
         self.document = document
+        cw_document_set_text_measurer(document, measureDocumentText)
         buildWelcomeDocument()
         relayout()
     }
 
     deinit {
+        if let preview { cw_layout_destroy(preview) }
         if let layout { cw_layout_destroy(layout) }
         cw_document_destroy(document)
     }
 
+    private var displayedLayout: OpaquePointer? { preview ?? layout }
+
     var pageCount: Int {
         _ = revision
-        return layout.map { Int(cw_layout_page_count($0)) } ?? 0
+        return displayedLayout.map { Int(cw_layout_page_count($0)) } ?? 0
     }
 
     var pageSetup: CWPageSetup {
-        layout.map { cw_layout_page_setup($0) } ?? cw_page_setup_letter()
+        displayedLayout.map { cw_layout_page_setup($0) } ?? cw_page_setup_letter()
     }
 
     func itemCount(page: Int) -> Int {
-        guard let layout else { return 0 }
+        guard let layout = displayedLayout else { return 0 }
         return Int(cw_layout_item_count(layout, page))
     }
 
     func item(page: Int, index: Int) -> CWLayoutItem? {
-        guard let layout, let pointer = cw_layout_item(layout, page, index) else { return nil }
+        guard let layout = displayedLayout, let pointer = cw_layout_item(layout, page, index) else { return nil }
         return pointer.pointee
     }
 
-    func appendDraft() {
+    func beginCellEdit(page: Int, at point: CGPoint) -> DocumentTextEdit? {
+        var target = CWTextTarget()
+        guard let layout,
+              cw_layout_text_target_at(layout, page, Float(point.x), Float(point.y), &target) != 0,
+              target.type == CW_ITEM_TABLE_CELL,
+              let edit = cw_text_edit_begin(document, target) else { return nil }
+        return DocumentTextEdit(edit)
+    }
+
+    func beginParagraphEdit(_ block: UInt32) -> DocumentTextEdit? {
+        let target = CWTextTarget(type: CW_ITEM_TEXT, block_index: block, row: 0, column: 0)
+        return cw_text_edit_begin(document, target).map(DocumentTextEdit.init)
+    }
+
+    func showPreview(_ edit: DocumentTextEdit) -> Bool {
+        guard let updated = cw_text_edit_preview(edit.handle) else { return false }
+        if let preview { cw_layout_destroy(preview) }
+        preview = updated
+        revision &+= 1
+        return true
+    }
+
+    func clearPreview() {
+        guard let preview else { return }
+        cw_layout_destroy(preview)
+        self.preview = nil
+        revision &+= 1
+    }
+
+    func apply(_ edit: DocumentTextEdit) -> Bool {
+        guard let updated = cw_text_edit_commit(edit.handle) else { return false }
+        installLayout(updated)
+        return true
+    }
+
+    func appendParagraph() {
         var style = cw_text_style_default()
         style.bold = bold ? 1 : 0
         style.font_size = 13
         style.foreground = colorComponents(selectedColor)
         let paragraph = cw_document_append_paragraph(document, CW_ALIGN_LEFT, 4, 12)
         guard paragraph != .max else { return }
-        draft.withCString { text in
-            _ = cw_paragraph_append_text(document, paragraph, text, style)
-        }
-        draft = ""
+        _ = cw_paragraph_append_text(document, paragraph, "", style)
         relayout()
+        requestedParagraph = UInt32(exactly: paragraph)
     }
 
-    func appendTable() {
+    func appendTable(welcome: Bool = false) {
         let columns: [Float] = [1, 2, 1]
         let table = columns.withUnsafeBufferPointer {
             cw_document_append_table(document, 4, columns.count, $0.baseAddress)
@@ -83,12 +152,12 @@ final class EditorEngine: ObservableObject {
         let body = cw_text_style_default()
         let headerFill = CWColor(r: 226, g: 234, b: 248, a: 255)
         let bodyFill = CWColor(r: 255, g: 255, b: 255, a: 255)
-        let values = [
+        let values = welcome ? [
             ["Feature", "Shared engine implementation", "Status"],
             ["Text", "Rich UTF-8 style runs", "Ready"],
             ["Pages", "Automatic line and page breaks", "Ready"],
             ["Tables", "Weighted columns and repeated headers", "Ready"]
-        ]
+        ] : Array(repeating: Array(repeating: "", count: columns.count), count: 4)
         for row in values.indices {
             for column in values[row].indices {
                 values[row][column].withCString { text in
@@ -139,12 +208,21 @@ final class EditorEngine: ObservableObject {
         ". The same document model and pagination snapshots feed the Qt frontend on Windows and Linux.".withCString {
             _ = cw_paragraph_append_text(document, intro, $0, body)
         }
-        appendTable()
+        appendTable(welcome: true)
     }
 
     private func relayout() {
+        guard let updated = cw_document_layout(document) else { return }
+        installLayout(updated)
+    }
+
+    private func installLayout(_ updated: OpaquePointer) {
+        if let preview {
+            cw_layout_destroy(preview)
+            self.preview = nil
+        }
         if let layout { cw_layout_destroy(layout) }
-        layout = cw_document_layout(document)
+        layout = updated
         revision &+= 1
     }
 
@@ -156,47 +234,65 @@ final class EditorEngine: ObservableObject {
     }
 }
 
+final class DocumentTextEdit: Identifiable {
+    let handle: OpaquePointer
+
+    init(_ handle: OpaquePointer) {
+        self.handle = handle
+    }
+
+    deinit { cw_text_edit_destroy(handle) }
+
+    var text: String {
+        cw_text_edit_text(handle).map { String(cString: $0) } ?? ""
+    }
+
+    func update(_ text: String) -> Bool {
+        guard !text.utf8.contains(0) else { return false }
+        return text.withCString { cw_text_edit_update(handle, $0) != 0 }
+    }
+
+    func replace(_ bytes: Range<Int>, with text: String) -> Bool {
+        guard !text.utf8.contains(0) else { return false }
+        return text.withCString { cw_text_edit_replace(handle, bytes.lowerBound, bytes.count, $0) != 0 }
+    }
+}
+
 struct EditorView: View {
     @StateObject private var engine = EditorEngine()
+    @State private var edit: DocumentTextEdit?
 
     var body: some View {
         VStack(spacing: 0) {
             formattingBar
             Divider()
-            ScrollView([.vertical, .horizontal]) {
-                LazyVStack(spacing: 28) {
-                    ForEach(0..<engine.pageCount, id: \.self) { page in
-                        PageCanvas(engine: engine, page: page)
-                    }
-                }
-                .padding(36)
-            }
-            .background(Color(nsColor: .underPageBackgroundColor))
+            PaginatedEditor(engine: engine) { edit = $0 }
             Divider()
             HStack {
-                Text("Page \(max(engine.pageCount, 1))")
+                Text("\(engine.pageCount) \(engine.pageCount == 1 ? "page" : "pages")")
                 Spacer()
-                Text("C engine • Letter • 72 pt/in")
+                Text("Click text to edit")
             }
             .font(.caption)
             .foregroundStyle(.secondary)
             .padding(.horizontal, 14)
             .frame(height: 28)
         }
+        .sheet(item: $edit) { session in
+            TextEditSheet(edit: session) { engine.apply(session) }
+        }
     }
 
     private var formattingBar: some View {
         HStack(spacing: 10) {
-            TextField("Add a paragraph", text: $engine.draft)
-                .textFieldStyle(.roundedBorder)
-                .frame(minWidth: 260)
-                .onSubmit { engine.appendDraft() }
             Toggle("B", isOn: $engine.bold)
                 .toggleStyle(.button)
                 .fontWeight(.bold)
+                .help("Bold for new paragraphs")
             ColorPicker("Text color", selection: $engine.selectedColor, supportsOpacity: false)
                 .labelsHidden()
-            Button("Add Text") { engine.appendDraft() }
+                .help("Text color for new paragraphs")
+            Button("Paragraph", systemImage: "paragraphsign") { engine.appendParagraph() }
                 .keyboardShortcut(.return, modifiers: [.command])
             Divider().frame(height: 22)
             Button("Table", systemImage: "tablecells") { engine.appendTable() }
@@ -209,68 +305,45 @@ struct EditorView: View {
     }
 }
 
-struct PageCanvas: View {
-    @ObservedObject var engine: EditorEngine
-    let page: Int
+private struct TextEditSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @FocusState private var textFocused: Bool
+    @State private var text: String
+    @State private var failed = false
+    let edit: DocumentTextEdit
+    let apply: () -> Bool
+
+    init(edit: DocumentTextEdit, apply: @escaping () -> Bool) {
+        self.edit = edit
+        self.apply = apply
+        _text = State(initialValue: edit.text)
+    }
 
     var body: some View {
-        let setup = engine.pageSetup
-        Canvas { context, _ in
-            for index in 0..<engine.itemCount(page: page) {
-                guard let item = engine.item(page: page, index: index) else { continue }
-                draw(item, in: &context)
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Edit Table Cell")
+                .font(.headline)
+            TextEditor(text: $text)
+                .focused($textFocused)
+                .accessibilityLabel("Cell text")
+                .border(.quaternary)
+                .onChange(of: text) { _, value in failed = !edit.update(value) }
+            if failed {
+                Text("Couldn’t apply the text. Check the input and try again.")
+                    .foregroundStyle(.red)
+            }
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel) { dismiss() }
+                Button("Apply") {
+                    if edit.update(text) && apply() { dismiss() }
+                    else { failed = true }
+                }
+                .keyboardShortcut(.return, modifiers: [.command])
             }
         }
-        .frame(width: CGFloat(setup.width), height: CGFloat(setup.height))
-        .background(.white)
-        .shadow(color: .black.opacity(0.18), radius: 9, y: 4)
-        .accessibilityLabel("Document page \(page + 1)")
-    }
-
-    private func draw(_ item: CWLayoutItem, in context: inout GraphicsContext) {
-        let rect = CGRect(x: CGFloat(item.x), y: CGFloat(item.y),
-                          width: CGFloat(item.width), height: CGFloat(item.height))
-        switch item.type {
-        case CW_ITEM_TEXT:
-            drawText(item, rect: rect, in: &context)
-        case CW_ITEM_TABLE_CELL:
-            context.fill(Path(rect), with: .color(color(item.fill)))
-            context.stroke(Path(rect), with: .color(.gray.opacity(0.55)), lineWidth: 0.7)
-            drawText(item, rect: rect.insetBy(dx: 6, dy: 5), in: &context)
-        case CW_ITEM_IMAGE:
-            if let resource = item.resource.map({ String(cString: $0) }),
-               let image = NSImage(contentsOfFile: resource) {
-                context.draw(Image(nsImage: image), in: rect)
-            } else {
-                context.fill(Path(roundedRect: rect, cornerRadius: 6), with: .color(.blue.opacity(0.08)))
-                context.stroke(Path(roundedRect: rect, cornerRadius: 6),
-                               with: .color(.blue.opacity(0.35)), style: StrokeStyle(dash: [7, 5]))
-                context.draw(Text("Image").font(.title3).foregroundStyle(.blue.opacity(0.65)),
-                             at: CGPoint(x: rect.midX, y: rect.midY))
-            }
-        default:
-            break
-        }
-    }
-
-    private func drawText(_ item: CWLayoutItem, rect: CGRect, in context: inout GraphicsContext) {
-        guard let pointer = item.text else { return }
-        if item.style.background.a != 0 {
-            context.fill(Path(rect), with: .color(color(item.style.background)))
-        }
-        let family = item.style.font_family.map { String(cString: $0) } ?? "Helvetica"
-        var font = Font.custom(family, size: CGFloat(item.style.font_size))
-        if item.style.bold != 0 { font = font.weight(.bold) }
-        let text = Text(String(cString: pointer))
-            .font(font)
-            .italic(item.style.italic != 0)
-            .underline(item.style.underline != 0)
-            .foregroundStyle(color(item.style.foreground))
-        context.draw(text, in: rect)
-    }
-
-    private func color(_ value: CWColor) -> Color {
-        Color(red: Double(value.r) / 255, green: Double(value.g) / 255,
-              blue: Double(value.b) / 255, opacity: Double(value.a) / 255)
+        .padding(20)
+        .frame(width: 480, height: 300)
+        .onAppear { textFocused = true }
     }
 }

@@ -40,11 +40,10 @@ and configured header rows repeat after a page break.
 
 ## Planned production layers
 
-The current fallback width estimator keeps the engine dependency-free and deterministic. A
-production typography layer should add a C callback interface for shaped glyph runs and platform
-font metrics, backed by Core Text on macOS and DirectWrite/FreeType-HarfBuzz on Windows/Linux. The
-C engine will still own line breaking and pagination; the adapters will supply exact advances,
-clusters, glyph IDs, and fallback-font decisions.
+The C engine can ask the frontend to measure UTF-8 spans in points. macOS measures with Core Text
+and renders with the same resolved fonts. The dependency-free fallback remains available for other
+callers. The engine owns line and page breaks. Shaping across style fragments, bidirectional layout,
+and exact line heights will require more typography data.
 
 Editing should evolve around transaction objects so a single user gesture is one undoable unit.
 Selection endpoints should use `(block, UTF-8 byte offset, affinity)` and layout snapshots should

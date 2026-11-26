@@ -1,5 +1,6 @@
 #include "cword/cword.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -51,6 +52,7 @@ typedef struct {
 
 struct CWDocument {
     CWPageSetup page;
+    CWMeasureText measure_text;
     CWBlock *blocks;
     size_t count;
     size_t capacity;
@@ -64,9 +66,18 @@ typedef struct {
 
 struct CWLayout {
     CWPageSetup page;
+    CWMeasureText measure_text;
     CWLayoutPage *pages;
     size_t count;
     size_t capacity;
+};
+
+struct CWTextEdit {
+    CWDocument *document;
+    CWTextTarget target;
+    CWParagraph paragraph;
+    char *text;
+    int committed;
 };
 
 static char *cw_strdup(const char *value) {
@@ -148,7 +159,7 @@ static void paragraph_dispose(CWParagraph *paragraph) {
 
 static void table_dispose(CWTable *table) {
     size_t index;
-    for (index = 0; index < table->rows * table->columns; ++index) {
+    for (index = 0; table->cells && index < table->rows * table->columns; ++index) {
         free(table->cells[index].text);
         style_dispose(&table->cells[index].style);
     }
@@ -172,6 +183,10 @@ void cw_document_destroy(CWDocument *document) {
 void cw_document_set_page_setup(CWDocument *document, CWPageSetup setup) {
     if (!document || setup.width <= 0.0f || setup.height <= 0.0f) return;
     document->page = setup;
+}
+
+void cw_document_set_text_measurer(CWDocument *document, CWMeasureText measure_text) {
+    if (document) document->measure_text = measure_text;
 }
 
 CWPageSetup cw_document_page_setup(const CWDocument *document) {
@@ -214,13 +229,11 @@ static CWParagraph *get_paragraph(CWDocument *document, size_t block_index) {
     return &document->blocks[block_index].value.paragraph;
 }
 
-int cw_paragraph_append_text(CWDocument *document, size_t block_index,
-                             const char *utf8, CWTextStyle style) {
-    CWParagraph *paragraph = get_paragraph(document, block_index);
+static int append_run(CWParagraph *paragraph, const char *text, size_t length, CWTextStyle style) {
     CWRun *run;
-    if (!paragraph || !utf8 || !paragraph_reserve(paragraph, paragraph->count + 1)) return 0;
+    if (!paragraph_reserve(paragraph, paragraph->count + 1)) return 0;
     run = &paragraph->runs[paragraph->count];
-    run->text = cw_strdup(utf8);
+    run->text = cw_strndup(text, length);
     run->style = style_copy(style);
     if (!run->text || !run->style.font_family) {
         free(run->text);
@@ -229,6 +242,12 @@ int cw_paragraph_append_text(CWDocument *document, size_t block_index,
     }
     paragraph->count++;
     return 1;
+}
+
+int cw_paragraph_append_text(CWDocument *document, size_t block_index,
+                             const char *utf8, CWTextStyle style) {
+    CWParagraph *paragraph = get_paragraph(document, block_index);
+    return paragraph && utf8 && append_run(paragraph, utf8, strlen(utf8), style);
 }
 
 static size_t paragraph_byte_length(const CWParagraph *paragraph) {
@@ -336,6 +355,10 @@ size_t cw_document_append_table(CWDocument *document, size_t rows, size_t column
         table->cells[index].text = cw_strdup("");
         table->cells[index].style = style_copy(cw_text_style_default());
         table->cells[index].fill = (CWColor){255, 255, 255, 255};
+        if (!table->cells[index].text || !table->cells[index].style.font_family) {
+            table_dispose(table);
+            return SIZE_MAX;
+        }
     }
     return document->count++;
 }
@@ -408,7 +431,12 @@ static size_t utf8_codepoints(const char *text, size_t length) {
     return count;
 }
 
-static float text_width(const char *text, size_t length, const CWTextStyle *style) {
+static float text_width(const CWLayout *layout, const char *text, size_t length,
+                        const CWTextStyle *style) {
+    if (layout->measure_text && length > 0) {
+        float width = layout->measure_text(text, length, style);
+        if (isfinite(width) && width >= 0) return width;
+    }
     float weight = style->bold ? 0.57f : 0.53f;
     return (float)utf8_codepoints(text, length) * style->font_size * weight;
 }
@@ -418,6 +446,206 @@ static size_t utf8_next(const char *text, size_t offset, size_t length) {
     while (next < length && ((unsigned char)text[next] & 0xc0u) == 0x80u) ++next;
     return next;
 }
+
+static int utf8_boundary(const char *text, size_t offset) {
+    return ((unsigned char)text[offset] & 0xc0u) != 0x80u;
+}
+
+static CWCell *get_edit_cell(CWDocument *document, CWTextTarget target) {
+    CWBlock *block = &document->blocks[target.block_index];
+    if (block->type != CW_BLOCK_TABLE) return NULL;
+    CWTable *table = &block->value.table;
+    if (target.row >= table->rows || target.column >= table->columns) return NULL;
+    return &table->cells[target.row * table->columns + target.column];
+}
+
+CWTextEdit *cw_text_edit_begin(CWDocument *document, CWTextTarget target) {
+    if (!document || target.block_index >= document->count) return NULL;
+    CWTextEdit *edit = (CWTextEdit *)calloc(1, sizeof(*edit));
+    if (!edit) return NULL;
+    edit->document = document;
+    edit->target = target;
+    if (target.type == CW_ITEM_TABLE_CELL) {
+        CWCell *cell = get_edit_cell(document, target);
+        if (cell) edit->text = cw_strdup(cell->text);
+    } else if (target.type == CW_ITEM_TEXT) {
+        CWParagraph *source = get_paragraph(document, target.block_index);
+        if (!source) goto fail;
+        edit->text = (char *)malloc(paragraph_byte_length(source) + 1);
+        if (!edit->text) goto fail;
+        edit->paragraph = (CWParagraph){
+            .alignment = source->alignment,
+            .space_before = source->space_before,
+            .space_after = source->space_after
+        };
+        size_t offset = 0;
+        for (size_t index = 0; index < source->count; ++index) {
+            const CWRun *run = &source->runs[index];
+            size_t length = strlen(run->text);
+            if (!append_run(&edit->paragraph, run->text, length, run->style)) goto fail;
+            memcpy(edit->text + offset, run->text, length);
+            offset += length;
+        }
+        edit->text[offset] = '\0';
+    }
+    if (edit->text) return edit;
+fail:
+    cw_text_edit_destroy(edit);
+    return NULL;
+}
+
+void cw_text_edit_destroy(CWTextEdit *edit) {
+    if (!edit) return;
+    paragraph_dispose(&edit->paragraph);
+    free(edit->text);
+    free(edit);
+}
+
+const char *cw_text_edit_text(const CWTextEdit *edit) {
+    return edit && !edit->committed ? edit->text : NULL;
+}
+
+static CWTextStyle style_at(const CWParagraph *paragraph, size_t offset) {
+    for (size_t index = 0; index < paragraph->count; ++index) {
+        const CWRun *run = &paragraph->runs[index];
+        size_t length = strlen(run->text);
+        if (offset < length) return run->style;
+        offset -= length;
+    }
+    return paragraph->count ? paragraph->runs[0].style : cw_text_style_default();
+}
+
+static int same_color(CWColor a, CWColor b) {
+    return a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a;
+}
+
+static int same_style(CWTextStyle a, CWTextStyle b) {
+    return a.font_size == b.font_size && a.bold == b.bold && a.italic == b.italic &&
+           a.underline == b.underline && same_color(a.foreground, b.foreground) &&
+           same_color(a.background, b.background) && strcmp(a.font_family, b.font_family) == 0;
+}
+
+static int append_edit_run(CWParagraph *paragraph, const char *text, size_t length,
+                           CWTextStyle style) {
+    if (paragraph->count == 0) return append_run(paragraph, text, length, style);
+    CWRun *last = &paragraph->runs[paragraph->count - 1];
+    if (!same_style(last->style, style)) return append_run(paragraph, text, length, style);
+    size_t old_length = strlen(last->text);
+    char *combined = (char *)realloc(last->text, old_length + length + 1);
+    if (!combined) return 0;
+    memcpy(combined + old_length, text, length);
+    combined[old_length + length] = '\0';
+    last->text = combined;
+    return 1;
+}
+
+static int append_slice(CWParagraph *output, const CWParagraph *source, size_t start, size_t end) {
+    size_t position = 0;
+    for (size_t index = 0; index < source->count && position < end; ++index) {
+        const CWRun *run = &source->runs[index];
+        size_t run_end = position + strlen(run->text);
+        size_t first = start > position ? start : position;
+        size_t last = end < run_end ? end : run_end;
+        if (first < last && !append_edit_run(output, run->text + (first - position),
+                                             last - first, run->style)) return 0;
+        position = run_end;
+    }
+    return 1;
+}
+
+static int replace_staged_paragraph(CWParagraph *paragraph, size_t old_length, size_t start,
+                                    size_t end, const char *text, size_t inserted_length) {
+    /* A replacement inherits the first removed character; an insertion uses
+       the preceding character when available. */
+    size_t style_offset = (end == start && start > 0) ? start - 1 : start;
+    CWTextStyle style = style_at(paragraph, style_offset);
+    CWParagraph result = *paragraph;
+    result.runs = NULL;
+    result.count = result.capacity = 0;
+    if (!append_slice(&result, paragraph, 0, start) ||
+        ((inserted_length > 0 || end - start == old_length) &&
+         !append_edit_run(&result, text, inserted_length, style)) ||
+        !append_slice(&result, paragraph, end, old_length)) {
+        paragraph_dispose(&result);
+        return 0;
+    }
+    paragraph_dispose(paragraph);
+    *paragraph = result;
+    return 1;
+}
+
+static int replace_staged_text(CWTextEdit *edit, size_t start, size_t end,
+                               const char *text, size_t inserted_length) {
+    size_t old_length = strlen(edit->text);
+    size_t retained_length = old_length - (end - start);
+    if (inserted_length >= SIZE_MAX - retained_length) return 0;
+    char *copy = (char *)malloc(retained_length + inserted_length + 1);
+    if (!copy) return 0;
+    memcpy(copy, edit->text, start);
+    memcpy(copy + start, text, inserted_length);
+    memcpy(copy + start + inserted_length, edit->text + end, old_length - end + 1);
+    if (edit->target.type == CW_ITEM_TEXT &&
+        !replace_staged_paragraph(&edit->paragraph, old_length, start, end, text, inserted_length)) {
+        free(copy);
+        return 0;
+    }
+    free(edit->text);
+    edit->text = copy;
+    return 1;
+}
+
+int cw_text_edit_replace(CWTextEdit *edit, size_t offset, size_t length, const char *utf8) {
+    if (!edit || edit->committed || !utf8) return 0;
+    size_t old_length = strlen(edit->text);
+    if (offset > old_length || length > old_length - offset ||
+        !utf8_boundary(edit->text, offset) || !utf8_boundary(edit->text, offset + length)) return 0;
+    if (!length && !*utf8) return 1;
+    return replace_staged_text(edit, offset, offset + length, utf8, strlen(utf8));
+}
+
+int cw_text_edit_update(CWTextEdit *edit, const char *utf8) {
+    if (!edit || edit->committed || !utf8) return 0;
+    if (strcmp(edit->text, utf8) == 0) return 1;
+    const char *old_text = edit->text;
+    size_t old_end = strlen(old_text), new_end = strlen(utf8), prefix = 0;
+    while (old_text[prefix] && old_text[prefix] == utf8[prefix]) ++prefix;
+    while (prefix > 0 && (!utf8_boundary(old_text, prefix) || !utf8_boundary(utf8, prefix)))
+        --prefix;
+    while (old_end > prefix && new_end > prefix && old_text[old_end - 1] == utf8[new_end - 1]) {
+        --old_end;
+        --new_end;
+    }
+    while (!utf8_boundary(old_text, old_end) || !utf8_boundary(utf8, new_end)) {
+        ++old_end;
+        ++new_end;
+    }
+    return replace_staged_text(edit, prefix, old_end, utf8 + prefix, new_end - prefix);
+}
+
+static CWLayout *layout_with_edit(CWTextEdit *edit, int commit) {
+    if (!edit || edit->committed) return NULL;
+    CWLayout *layout;
+    if (edit->target.type == CW_ITEM_TABLE_CELL) {
+        CWCell *cell = get_edit_cell(edit->document, edit->target);
+        char *previous = cell->text;
+        cell->text = edit->text;
+        layout = cw_document_layout(edit->document);
+        if (layout && commit) edit->text = previous;
+        else cell->text = previous;
+    } else {
+        CWParagraph *paragraph = get_paragraph(edit->document, edit->target.block_index);
+        CWParagraph previous = *paragraph;
+        *paragraph = edit->paragraph;
+        layout = cw_document_layout(edit->document);
+        if (layout && commit) edit->paragraph = previous;
+        else *paragraph = previous;
+    }
+    edit->committed = layout != NULL && commit;
+    return layout;
+}
+
+CWLayout *cw_text_edit_preview(CWTextEdit *edit) { return layout_with_edit(edit, 0); }
+CWLayout *cw_text_edit_commit(CWTextEdit *edit) { return layout_with_edit(edit, 1); }
 
 static float alignment_offset(CWAlignment alignment, float used, float available) {
     if (alignment == CW_ALIGN_CENTER) return (available - used) * 0.5f;
@@ -435,19 +663,25 @@ static void align_line(CWLayoutPage *page, size_t start, CWAlignment alignment,
 }
 
 static int add_text_item(CWLayout *layout, size_t page_index, uint32_t block_index,
-                         float x, float y, const char *text, size_t length,
+                         float x, float y, float width, const char *text, size_t length, size_t offset,
                          const CWTextStyle *style) {
     CWLayoutItem *item = layout_add_item(layout, page_index);
     if (!item) return 0;
     item->type = CW_ITEM_TEXT;
     item->x = x;
     item->y = y;
-    item->width = text_width(text, length, style);
+    item->width = width;
     item->height = style->font_size * 1.25f;
     item->text = cw_strndup(text, length);
     item->style = style_copy(*style);
     item->block_index = block_index;
+    item->text_offset = offset;
     return item->text && item->style.font_family;
+}
+
+static int add_empty_line(CWLayout *layout, size_t page_index, uint32_t block_index,
+                          float x, float y, size_t offset, const CWTextStyle *style) {
+    return add_text_item(layout, page_index, block_index, x, y, 12.0f, "", 0, offset, style);
 }
 
 static int layout_paragraph(CWLayout *layout, const CWParagraph *paragraph, uint32_t block_index,
@@ -457,7 +691,8 @@ static int layout_paragraph(CWLayout *layout, const CWParagraph *paragraph, uint
     float bottom = layout->page.height - layout->page.margin_bottom;
     float x = left, line_height = 15.0f;
     size_t line_start = layout->pages[*page_index].count;
-    size_t run_index;
+    size_t run_index, run_start = 0;
+    CWTextStyle last_style = cw_text_style_default();
     *cursor_y += paragraph->space_before;
     if (*cursor_y + line_height > bottom) {
         if (!layout_add_page(layout)) return 0;
@@ -469,12 +704,18 @@ static int layout_paragraph(CWLayout *layout, const CWParagraph *paragraph, uint
         const CWRun *run = &paragraph->runs[run_index];
         const char *text = run->text;
         size_t length = strlen(text), offset = 0;
+        last_style = run->style;
         float run_height = run->style.font_size * 1.25f;
         if (run_height > line_height) line_height = run_height;
         while (offset < length) {
             size_t end = offset;
             int whitespace = text[offset] == ' ' || text[offset] == '\t';
             if (text[offset] == '\n') {
+                if (line_start == layout->pages[*page_index].count) {
+                    if (!add_empty_line(layout, *page_index, block_index, left, *cursor_y,
+                                        run_start + offset, &run->style)) return 0;
+                    x += 12.0f;
+                }
                 align_line(&layout->pages[*page_index], line_start, paragraph->alignment,
                            left, available, x - left);
                 *cursor_y += line_height;
@@ -490,7 +731,7 @@ static int layout_paragraph(CWLayout *layout, const CWParagraph *paragraph, uint
                    ((text[end] == ' ' || text[end] == '\t') == whitespace)) ++end;
             while (offset < end) {
                 size_t piece_end = end;
-                float width = text_width(text + offset, piece_end - offset, &run->style);
+                float width = text_width(layout, text + offset, piece_end - offset, &run->style);
                 if (x > left && !whitespace && x + width > left + available) {
                     align_line(&layout->pages[*page_index], line_start, paragraph->alignment,
                                left, available, x - left);
@@ -501,20 +742,22 @@ static int layout_paragraph(CWLayout *layout, const CWParagraph *paragraph, uint
                     }
                     line_start = layout->pages[*page_index].count;
                 }
-                if (x == left && whitespace) { offset = piece_end; continue; }
-                if (width > available) {
+                if (whitespace && x + width > left + available) {
+                    width = left + available > x ? left + available - x : 0.0f;
+                } else if (width > available) {
                     size_t probe = offset, best = offset;
                     while (probe < piece_end) {
                         size_t next = utf8_next(text, probe, piece_end);
-                        if (text_width(text + offset, next - offset, &run->style) > available) break;
+                        if (text_width(layout, text + offset, next - offset, &run->style) > available) break;
                         best = next; probe = next;
                     }
                     if (best == offset) best = utf8_next(text, offset, piece_end);
                     piece_end = best;
-                    width = text_width(text + offset, piece_end - offset, &run->style);
+                    width = text_width(layout, text + offset, piece_end - offset, &run->style);
                 }
-                if (!add_text_item(layout, *page_index, block_index, x, *cursor_y,
-                                   text + offset, piece_end - offset, &run->style)) return 0;
+                if (!add_text_item(layout, *page_index, block_index, x, *cursor_y, width,
+                                   text + offset, piece_end - offset, run_start + offset,
+                                   &run->style)) return 0;
                 x += width;
                 offset = piece_end;
                 if (offset < end) {
@@ -529,6 +772,12 @@ static int layout_paragraph(CWLayout *layout, const CWParagraph *paragraph, uint
                 }
             }
         }
+        run_start += length;
+    }
+    if (line_start == layout->pages[*page_index].count) {
+        if (!add_empty_line(layout, *page_index, block_index, left, *cursor_y,
+                            run_start, &last_style)) return 0;
+        x += 12.0f;
     }
     align_line(&layout->pages[*page_index], line_start, paragraph->alignment,
                left, available, x - left);
@@ -560,14 +809,23 @@ static int layout_image(CWLayout *layout, const CWImage *image, uint32_t block_i
     return item->resource != NULL;
 }
 
-static float cell_row_height(const CWTable *table, size_t row, const float *widths) {
+static float cell_row_height(const CWLayout *layout, const CWTable *table, size_t row,
+                             const float *widths) {
     size_t column;
     float height = 26.0f;
     for (column = 0; column < table->columns; ++column) {
         const CWCell *cell = &table->cells[row * table->columns + column];
         float usable = widths[column] - 12.0f;
-        float text = text_width(cell->text, strlen(cell->text), &cell->style);
-        size_t lines = usable > 1.0f ? (size_t)(text / usable) + 1 : 1;
+        const char *line = cell->text;
+        size_t lines = 0;
+        for (;;) {
+            size_t length = strcspn(line, "\n");
+            float width = text_width(layout, line, length, &cell->style);
+            lines += usable > 1.0f ? (size_t)(width / usable) + 1 : 1;
+            line += length;
+            if (*line == '\0') break;
+            ++line;
+        }
         float candidate = (float)lines * cell->style.font_size * 1.25f + 10.0f;
         if (candidate > height) height = candidate;
     }
@@ -610,13 +868,13 @@ static int layout_table(CWLayout *layout, const CWTable *table, uint32_t block_i
         widths[column] = available * weight / sum;
     }
     for (row = 0; row < table->rows; ++row) {
-        float height = cell_row_height(table, row, widths);
+        float height = cell_row_height(layout, table, row, widths);
         if (*cursor_y + height > bottom && *cursor_y > layout->page.margin_top) {
             size_t header;
             if (!layout_add_page(layout)) { free(widths); return 0; }
             ++*page_index; *cursor_y = layout->page.margin_top;
             for (header = 0; header < table->header_rows && header < row; ++header) {
-                float header_height = cell_row_height(table, header, widths);
+                float header_height = cell_row_height(layout, table, header, widths);
                 if (!add_table_row(layout, table, block_index, header, *page_index,
                                    *cursor_y, widths, header_height)) { free(widths); return 0; }
                 *cursor_y += header_height;
@@ -639,6 +897,7 @@ CWLayout *cw_document_layout(const CWDocument *document) {
     layout = (CWLayout *)calloc(1, sizeof(*layout));
     if (!layout) return NULL;
     layout->page = document->page;
+    layout->measure_text = document->measure_text;
     if (!layout_add_page(layout)) { cw_layout_destroy(layout); return NULL; }
     cursor_y = layout->page.margin_top;
     for (block_index = 0; block_index < document->count; ++block_index) {
@@ -686,4 +945,20 @@ const CWLayoutItem *cw_layout_item(const CWLayout *layout, size_t page_index, si
     if (!layout || page_index >= layout->count || item_index >= layout->pages[page_index].count)
         return NULL;
     return &layout->pages[page_index].items[item_index];
+}
+
+int cw_layout_text_target_at(const CWLayout *layout, size_t page_index,
+                             float x, float y, CWTextTarget *target) {
+    if (!target) return 0;
+    size_t count = cw_layout_item_count(layout, page_index);
+    while (count > 0) {
+        const CWLayoutItem *item = cw_layout_item(layout, page_index, --count);
+        if (x >= item->x && x < item->x + item->width &&
+            y >= item->y && y < item->y + item->height) {
+            if (item->type == CW_ITEM_IMAGE) return 0;
+            *target = (CWTextTarget){item->type, item->block_index, item->row, item->column};
+            return 1;
+        }
+    }
+    return 0;
 }
