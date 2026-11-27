@@ -12,6 +12,11 @@ paragraph or table cell to place the caret and type directly on the page. Typing
 deleting reflow the document as you edit. Tab and Shift-Tab move between cells in a table.
 Use Paragraph to add a blank paragraph at the end of the document.
 
+The formatting bar applies font, size, bold, italic, underline, strikethrough, text color, and
+highlight to selected text. With a collapsed selection, changes apply to what you type next.
+Alignment applies to the active paragraph or table cell. Use Command-B, Command-I, and Command-U
+for the corresponding character styles.
+
 ## Repository layout
 
 ```text

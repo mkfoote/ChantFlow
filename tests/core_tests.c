@@ -314,6 +314,73 @@ static void test_inline_cell_wrap_and_continuation(void) {
     cw_document_destroy(document);
 }
 
+static void test_range_formatting_preserves_runs(void) {
+    CWDocument *document = cw_document_create();
+    CWPageSetup page = {240, 100, 10, 10, 10, 10};
+    cw_document_set_page_setup(document, page);
+    size_t paragraph = cw_document_append_paragraph(document, CW_ALIGN_LEFT, 55, 0);
+    CWTextStyle style = cw_text_style_default();
+    assert(cw_paragraph_append_text(document, paragraph, "aé", style));
+    style.bold = 1;
+    assert(cw_paragraph_append_text(document, paragraph, "bc", style));
+    CWTextTarget target = {CW_ITEM_TEXT, (uint32_t)paragraph, 0, 0};
+    CWTextEdit *edit = cw_text_edit_begin(document, target);
+    CWTextStyle summary;
+    CWStyleFields mixed;
+    assert(edit && cw_text_edit_style(edit, 1, 3, &summary, &mixed));
+    assert(!summary.bold && mixed == CW_STYLE_BOLD);
+    style.font_size = 30;
+    style.italic = 1;
+    style.foreground = (CWColor){145, 27, 64, 255};
+    CWStyleFields fields = CW_STYLE_SIZE | CW_STYLE_ITALIC | CW_STYLE_FOREGROUND;
+    assert(!cw_text_edit_format(edit, 2, 2, style, fields));
+    assert(cw_text_edit_format(edit, 1, 3, style, fields));
+    assert(cw_text_edit_style(edit, 1, 3, &summary, &mixed));
+    assert(summary.italic && summary.font_size == 30 && mixed == CW_STYLE_BOLD);
+    assert(cw_text_edit_set_alignment(edit, CW_ALIGN_CENTER));
+    CWLayout *layout = cw_text_edit_commit(edit);
+    assert(layout && cw_layout_page_count(layout) == 2);
+    const CWLayoutItem *left = cw_layout_item(layout, 1, 0);
+    const CWLayoutItem *accent = cw_layout_item(layout, 1, 1);
+    const CWLayoutItem *bold = cw_layout_item(layout, 1, 2);
+    const CWLayoutItem *right = cw_layout_item(layout, 1, 3);
+    assert(left && accent && bold && right);
+    assert(left->x > page.margin_left && left->y == accent->y && bold->y == right->y);
+    assert(!left->style.italic && !right->style.italic);
+    assert(!accent->style.bold && bold->style.bold && bold->style.foreground.r == 145);
+    cw_layout_destroy(layout);
+    cw_text_edit_destroy(edit);
+    cw_document_destroy(document);
+}
+
+static void test_cell_formatting_and_typing_style(void) {
+    CWDocument *document = cw_document_create();
+    size_t table = cw_document_append_table(document, 1, 1, NULL);
+    CWColor fill = {238, 240, 245, 255};
+    CWTextStyle style = cw_text_style_default();
+    assert(cw_table_set_cell(document, table, 0, 0, "left right", style, fill));
+    CWTextTarget target = {CW_ITEM_TABLE_CELL, (uint32_t)table, 0, 0};
+    CWTextEdit *edit = cw_text_edit_begin(document, target);
+    style.strikethrough = 1;
+    style.background = (CWColor){255, 220, 0, 255};
+    assert(edit && cw_text_edit_format(edit, 5, 5, style, CW_STYLE_STRIKE | CW_STYLE_BACKGROUND));
+    assert(cw_text_edit_replace(edit, 10, 0, "!"));
+    assert(cw_text_edit_set_alignment(edit, CW_ALIGN_RIGHT));
+    CWLayout *layout = cw_text_edit_commit(edit);
+    assert(layout);
+    const CWLayoutItem *cell = cw_layout_item(layout, 0, 0);
+    assert(cell && cell->type == CW_ITEM_TABLE_CELL && cell->cell_line_count == 1 && cell->fill.b == fill.b);
+    const CWCellLine *line = cell->cell_lines;
+    assert(line->x > 0 && line->run_count == 2);
+    assert(line->runs[0].length == 5 && !line->runs[0].style.strikethrough);
+    assert(line->runs[1].offset == 5 && line->runs[1].length == 6);
+    assert(line->runs[1].style.strikethrough && line->runs[1].style.background.g == 220);
+    assert(strcmp(cell->text, "left right!") == 0);
+    cw_layout_destroy(layout);
+    cw_text_edit_destroy(edit);
+    cw_document_destroy(document);
+}
+
 int main(void) {
     test_rich_document_layout();
     test_editing_and_pagination();
@@ -321,6 +388,8 @@ int main(void) {
     test_measured_text_reflows_on_apply();
     test_inline_edit_offsets_and_preview();
     test_inline_cell_wrap_and_continuation();
+    test_range_formatting_preserves_runs();
+    test_cell_formatting_and_typing_style();
     puts("cword_core_tests: all tests passed");
     return 0;
 }

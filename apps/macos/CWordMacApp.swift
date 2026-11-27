@@ -68,8 +68,8 @@ final class EditorEngine: ObservableObject {
     nonisolated(unsafe) private var preview: OpaquePointer?
     @Published private(set) var revision = 0
     @Published private(set) var requestedParagraph: UInt32?
-    @Published var bold = false
-    @Published var selectedColor = Color(red: 0.12, green: 0.12, blue: 0.14)
+    @Published private(set) var formatting: InlineFormat?
+    weak var editor: InlinePageView?
 
     init() {
         guard let document = cw_document_create() else { fatalError("Unable to create document") }
@@ -110,6 +110,10 @@ final class EditorEngine: ObservableObject {
         cw_text_edit_begin(document, target.address).map(DocumentTextEdit.init)
     }
 
+    func updateFormatting(_ value: InlineFormat?) {
+        if formatting != value { formatting = value }
+    }
+
     func showPreview(_ edit: DocumentTextEdit) -> Bool {
         guard let updated = cw_text_edit_preview(edit.handle) else { return false }
         if let preview { cw_layout_destroy(preview) }
@@ -133,9 +137,7 @@ final class EditorEngine: ObservableObject {
 
     func appendParagraph() {
         var style = cw_text_style_default()
-        style.bold = bold ? 1 : 0
         style.font_size = 13
-        style.foreground = colorComponents(selectedColor)
         let paragraph = cw_document_append_paragraph(document, CW_ALIGN_LEFT, 4, 12)
         guard paragraph != .max else { return }
         _ = cw_paragraph_append_text(document, paragraph, "", style)
@@ -230,12 +232,6 @@ final class EditorEngine: ObservableObject {
         revision &+= 1
     }
 
-    private func colorComponents(_ color: Color) -> CWColor {
-        let converted = NSColor(color).usingColorSpace(.deviceRGB) ?? .textColor
-        return CWColor(r: UInt8(converted.redComponent * 255),
-                       g: UInt8(converted.greenComponent * 255),
-                       b: UInt8(converted.blueComponent * 255), a: 255)
-    }
 }
 
 final class DocumentTextEdit {
@@ -254,6 +250,21 @@ final class DocumentTextEdit {
     func replace(_ bytes: Range<Int>, with text: String) -> Bool {
         guard !text.utf8.contains(0) else { return false }
         return text.withCString { cw_text_edit_replace(handle, bytes.lowerBound, bytes.count, $0) != 0 }
+    }
+
+    func formatting(in bytes: Range<Int>) -> InlineFormat? {
+        var style = cw_text_style_default()
+        var mixed: CWStyleFields = 0
+        guard cw_text_edit_style(handle, bytes.lowerBound, bytes.count, &style, &mixed) != 0 else { return nil }
+        return InlineFormat(style, alignment: cw_text_edit_alignment(handle), mixed: mixed)
+    }
+
+    func format(_ bytes: Range<Int>, as format: InlineFormat, fields: CWStyleFields) -> Bool {
+        format.withStyle { cw_text_edit_format(handle, bytes.lowerBound, bytes.count, $0, fields) != 0 }
+    }
+
+    func align(_ choice: TextAlignmentChoice) -> Bool {
+        cw_text_edit_set_alignment(handle, choice.core) != 0
     }
 }
 
@@ -280,16 +291,11 @@ struct EditorView: View {
 
     private var formattingBar: some View {
         HStack(spacing: 10) {
-            Toggle("B", isOn: $engine.bold)
-                .toggleStyle(.button)
-                .fontWeight(.bold)
-                .help("Bold for new paragraphs")
-            ColorPicker("Text color", selection: $engine.selectedColor, supportsOpacity: false)
-                .labelsHidden()
-                .help("Text color for new paragraphs")
+            CharacterFormatBar(format: engine.formatting ?? InlineFormat()) { engine.editor?.applyFormat($0) }
+                .disabled(engine.formatting == nil)
+            Divider().frame(height: 22)
             Button("Paragraph", systemImage: "paragraphsign") { engine.appendParagraph() }
                 .keyboardShortcut(.return, modifiers: [.command])
-            Divider().frame(height: 22)
             Button("Table", systemImage: "tablecells") { engine.appendTable() }
             Button("Image", systemImage: "photo") { engine.chooseImage() }
             Spacer()

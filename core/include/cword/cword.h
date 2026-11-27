@@ -41,7 +41,20 @@ typedef struct {
     uint8_t underline;
     CWColor foreground;
     CWColor background;
+    uint8_t strikethrough;
 } CWTextStyle;
+
+typedef uint32_t CWStyleFields;
+enum {
+    CW_STYLE_FONT = 1u << 0,
+    CW_STYLE_SIZE = 1u << 1,
+    CW_STYLE_BOLD = 1u << 2,
+    CW_STYLE_ITALIC = 1u << 3,
+    CW_STYLE_UNDERLINE = 1u << 4,
+    CW_STYLE_STRIKE = 1u << 5,
+    CW_STYLE_FOREGROUND = 1u << 6,
+    CW_STYLE_BACKGROUND = 1u << 7
+};
 
 /* Measure a UTF-8 span in points. Return a negative value to use the core fallback.
    The span isn't necessarily NUL-terminated. */
@@ -63,8 +76,17 @@ typedef enum {
 } CWLayoutItemType;
 
 typedef struct {
+    size_t offset, length;
+    float x, width; /* Relative to the start of the cell line. */
+    CWTextStyle style;
+} CWCellTextRun;
+
+typedef struct {
     size_t offset, length; /* UTF-8 byte range in the cell's document text. */
     float width;
+    float x; /* Relative to the cell's left text padding. */
+    const CWCellTextRun *runs; /* Borrowed from the snapshot. */
+    size_t run_count;
 } CWCellLine;
 
 typedef struct {
@@ -145,6 +167,16 @@ CWORD_API int cw_text_edit_update(CWTextEdit *edit, const char *utf8);
 /* Replace an exact UTF-8 byte range at character boundaries. */
 CWORD_API int cw_text_edit_replace(CWTextEdit *edit, size_t offset, size_t length,
                                     const char *utf8);
+/* Gets the first style in a UTF-8 range and flags attributes that vary.
+   For a zero-length range, uses the preceding character if present.
+   The font family is borrowed until the edit is updated or destroyed. */
+CWORD_API int cw_text_edit_style(const CWTextEdit *edit, size_t offset, size_t length,
+                                  CWTextStyle *style, CWStyleFields *mixed);
+/* Changes only the requested fields on each run in a UTF-8 range. */
+CWORD_API int cw_text_edit_format(CWTextEdit *edit, size_t offset, size_t length,
+                                   CWTextStyle style, CWStyleFields fields);
+CWORD_API CWAlignment cw_text_edit_alignment(const CWTextEdit *edit);
+CWORD_API int cw_text_edit_set_alignment(CWTextEdit *edit, CWAlignment alignment);
 /* Returns an owned layout of the staged edit without changing the document. */
 CWORD_API CWLayout *cw_text_edit_preview(CWTextEdit *edit);
 /* On success returns an owned snapshot and closes the edit to further changes.

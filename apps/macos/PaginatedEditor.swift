@@ -11,7 +11,9 @@ struct PaginatedEditor: NSViewRepresentable {
         scroll.hasVerticalScroller = true
         scroll.hasHorizontalScroller = true
         scroll.backgroundColor = .underPageBackgroundColor
-        scroll.documentView = InlinePageView(engine: engine)
+        let editor = InlinePageView(engine: engine)
+        scroll.documentView = editor
+        engine.editor = editor
         return scroll
     }
 
@@ -39,8 +41,7 @@ private func styledText(_ text: String, _ style: CWTextStyle) -> NSAttributedStr
     return NSAttributedString(string: text, attributes: [
         NSAttributedString.Key(kCTFontAttributeName as String): documentFont(style),
         NSAttributedString.Key(kCTForegroundColorAttributeName as String): color.cgColor,
-        .foregroundColor: color,
-        .underlineStyle: style.underline == 0 ? 0 : NSUnderlineStyle.single.rawValue
+        .foregroundColor: color
     ])
 }
 
@@ -64,7 +65,11 @@ private struct TextFragment {
     let text: String
     let bytes: Range<Int>
     let shape: CTLine
+    let ascent: CGFloat
+    let foreground: CGColor
     let background: NSColor?
+    let underline: Bool
+    let strike: Bool
 
     init(_ item: CWLayoutItem) {
         self.init(rect: item.rect, text: item.text.map { String(cString: $0) } ?? "",
@@ -76,7 +81,13 @@ private struct TextFragment {
         self.text = text
         bytes = offset..<(offset + text.utf8.count)
         shape = CTLineCreateWithAttributedString(styledText(text, style))
+        var ascent: CGFloat = 0
+        CTLineGetTypographicBounds(shape, &ascent, nil, nil)
+        self.ascent = ascent
+        foreground = nativeColor(style.foreground).cgColor
         background = style.background.a == 0 ? nil : nativeColor(style.background)
+        underline = style.underline != 0
+        strike = style.strikethrough != 0
     }
 
     func byte(at x: CGFloat) -> Int {
@@ -105,6 +116,7 @@ private struct VisualLine {
 
     var start: Int { fragments.first?.bytes.lowerBound ?? 0 }
     var end: Int { fragments.last?.bytes.upperBound ?? 0 }
+    var baseline: CGFloat { rect.minY + (fragments.map(\.ascent).max() ?? 0) }
 
     func byte(at x: CGFloat) -> Int {
         fragments.first { x < $0.rect.maxX }?.byte(at: x) ?? end
@@ -142,6 +154,8 @@ final class InlinePageView: NSView, @preconcurrency NSTextInputClient {
     private var preferredPage: Int?
     private var verticalX: CGFloat?
     private var draggingSelection = false
+    private var pendingFormat: (value: InlineFormat, fields: CWStyleFields)?
+    private var formatRefreshScheduled = false
     private struct Composition {
         let baseRange: NSRange
         let text: String
@@ -234,9 +248,14 @@ final class InlinePageView: NSView, @preconcurrency NSTextInputClient {
     }
 
     private func addLine(_ target: EditorTextTarget, page: Int, fragment: TextFragment) {
+        addLine(VisualLine(target: target, page: page, rect: fragment.rect, fragments: [fragment]))
+    }
+
+    private func addLine(_ line: VisualLine) {
+        let target = line.target
         if targetLines[target] == nil { textOrder.append(target) }
         targetLines[target, default: []].append(lines.count)
-        lines.append(VisualLine(target: target, page: page, rect: fragment.rect, fragments: [fragment]))
+        lines.append(line)
     }
 
     private func addCellLines(_ item: CWLayoutItem, page: Int) {
@@ -253,12 +272,23 @@ final class InlinePageView: NSView, @preconcurrency NSTextInputClient {
         }
         for index in 0..<item.cell_line_count {
             let span = spans[index]
-            let bytes = UnsafeRawBufferPointer(start: text.advanced(by: span.offset - item.text_offset),
-                                               count: span.length)
-            let rect = CGRect(x: x, y: y + CGFloat(index) * height,
+            let rect = CGRect(x: x + CGFloat(span.x), y: y + CGFloat(index) * height,
                               width: CGFloat(span.width), height: height)
-            addLine(target, page: page, fragment: TextFragment(
-                rect: rect, text: String(decoding: bytes, as: UTF8.self), offset: span.offset, style: item.style))
+            guard let runs = span.runs else {
+                addLine(target, page: page, fragment: TextFragment(
+                    rect: rect, text: "", offset: span.offset, style: item.style))
+                continue
+            }
+            let fragments = (0..<span.run_count).map { runIndex in
+                let run = runs[runIndex]
+                let bytes = UnsafeRawBufferPointer(start: text.advanced(by: run.offset - item.text_offset),
+                                                   count: run.length)
+                let runRect = CGRect(x: rect.minX + CGFloat(run.x), y: rect.minY,
+                                     width: CGFloat(run.width), height: height)
+                return TextFragment(rect: runRect, text: String(decoding: bytes, as: UTF8.self),
+                                    offset: run.offset, style: run.style)
+            }
+            addLine(VisualLine(target: target, page: page, rect: rect, fragments: fragments))
         }
     }
 
@@ -306,6 +336,7 @@ final class InlinePageView: NSView, @preconcurrency NSTextInputClient {
             }
             for index in pageLines[page] {
                 let line = lines[index]
+                let baseline = line.baseline
                 for fragment in line.fragments {
                     fragment.background?.setFill()
                     if fragment.background != nil { fragment.rect.fill() }
@@ -319,11 +350,8 @@ final class InlinePageView: NSView, @preconcurrency NSTextInputClient {
                             CGRect(x: rect.minX, y: rect.maxY - 1, width: rect.width, height: 1).fill()
                         }
                     }
-                    if case .paragraph = line.target {
-                        draw(fragment, in: context, showEmptyMarker: true)
-                    } else {
-                        draw(fragment, in: context, showEmptyMarker: false)
-                    }
+                    let showEmptyMarker = if case .paragraph = line.target { true } else { false }
+                    draw(fragment, baseline: baseline, in: context, showEmptyMarker: showEmptyMarker)
                 }
             }
             for index in 0..<engine.itemCount(page: page) {
@@ -343,7 +371,8 @@ final class InlinePageView: NSView, @preconcurrency NSTextInputClient {
                       width: max(1, abs(end - start)), height: fragment.rect.height)
     }
 
-    private func draw(_ fragment: TextFragment, in context: CGContext, showEmptyMarker: Bool) {
+    private func draw(_ fragment: TextFragment, baseline: CGFloat, in context: CGContext,
+                      showEmptyMarker: Bool) {
         guard !fragment.text.isEmpty else {
             guard showEmptyMarker else { return }
             ("¶" as NSString).draw(at: fragment.rect.origin,
@@ -351,15 +380,27 @@ final class InlinePageView: NSView, @preconcurrency NSTextInputClient {
                                                     .font: NSFont.systemFont(ofSize: 12)])
             return
         }
-        var ascent: CGFloat = 0
-        CTLineGetTypographicBounds(fragment.shape, &ascent, nil, nil)
         context.saveGState()
-        context.translateBy(x: fragment.rect.minX, y: fragment.rect.minY + ascent)
+        context.translateBy(x: fragment.rect.minX, y: baseline)
         context.scaleBy(x: 1, y: -1)
         context.textMatrix = .identity
         context.textPosition = .zero
         CTLineDraw(fragment.shape, context)
         context.restoreGState()
+        if fragment.underline || fragment.strike {
+            context.saveGState()
+            context.setFillColor(fragment.foreground)
+            let thickness = max(0.75, fragment.ascent / 16)
+            if fragment.underline {
+                context.fill(CGRect(x: fragment.rect.minX, y: baseline + thickness,
+                                    width: fragment.rect.width, height: thickness))
+            }
+            if fragment.strike {
+                context.fill(CGRect(x: fragment.rect.minX, y: baseline - fragment.ascent * 0.30,
+                                    width: fragment.rect.width, height: thickness))
+            }
+            context.restoreGState()
+        }
     }
 
     private func drawImage(_ item: CWLayoutItem) {
@@ -486,12 +527,58 @@ final class InlinePageView: NSView, @preconcurrency NSTextInputClient {
     }
 
     private func setHead(_ index: Int, extending: Bool, line: Int? = nil, keepColumn: Bool = false) {
+        pendingFormat = nil
         if !extending { anchor = index }
         head = index
         preferredLine = line
         if let line { preferredPage = lines[line].page }
         if !keepColumn { verticalX = nil }
         updateCaret(reveal: true)
+        scheduleFormatRefresh()
+    }
+
+    private func scheduleFormatRefresh() {
+        guard !formatRefreshScheduled else { return }
+        formatRefreshScheduled = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.formatRefreshScheduled = false
+            self.engine.updateFormatting(self.currentFormat())
+        }
+    }
+
+    private func currentFormat() -> InlineFormat? {
+        if let pendingFormat { return pendingFormat.value }
+        guard let activeTarget,
+              let range = bytes(for: composition?.baseRange ?? selectedRange(), in: committedText),
+              let edit = engine.beginEdit(activeTarget) else { return nil }
+        return edit.formatting(in: range)
+    }
+
+    func applyFormat(_ change: FormatChange) {
+        unmarkText()
+        guard let activeTarget, let bytes = bytes(for: selectedRange(), in: committedText),
+              let edit = engine.beginEdit(activeTarget),
+              var format = pendingFormat?.value ?? edit.formatting(in: bytes) else { return }
+        if case .alignment(let alignment) = change {
+            guard edit.align(alignment), engine.apply(edit) else { NSSound.beep(); return }
+            pendingFormat?.value.alignment = alignment
+        } else {
+            let field = format.apply(change)
+            if bytes.isEmpty && !committedText.isEmpty {
+                pendingFormat = (format, (pendingFormat?.fields ?? 0) | field)
+            } else {
+                guard edit.format(bytes, as: format, fields: field), engine.apply(edit) else {
+                    NSSound.beep()
+                    return
+                }
+                pendingFormat = nil
+            }
+        }
+        window?.makeFirstResponder(self)
+        refresh()
+        updateCaret(reveal: true)
+        scheduleFormatRefresh()
     }
 
     private func lineIndex(at byte: Int) -> Int? {
@@ -571,7 +658,7 @@ final class InlinePageView: NSView, @preconcurrency NSTextInputClient {
 
     private func replace(_ range: NSRange, with text: String) {
         guard let activeTarget, let bytes = bytes(for: range, in: committedText),
-              let edit = engine.beginEdit(activeTarget), edit.replace(bytes, with: text),
+              let edit = engine.beginEdit(activeTarget), stageReplacement(edit, bytes, text),
               engine.apply(edit) else { NSSound.beep(); return }
         committedText = (committedText as NSString).replacingCharacters(in: range, with: text)
         composition = nil
@@ -581,6 +668,14 @@ final class InlinePageView: NSView, @preconcurrency NSTextInputClient {
         verticalX = nil
         refresh()
         updateCaret(reveal: true)
+        scheduleFormatRefresh()
+    }
+
+    private func stageReplacement(_ edit: DocumentTextEdit, _ bytes: Range<Int>, _ text: String) -> Bool {
+        guard edit.replace(bytes, with: text) else { return false }
+        guard let pendingFormat, !text.isEmpty else { return true }
+        let inserted = bytes.lowerBound..<(bytes.lowerBound + text.utf8.count)
+        return edit.format(inserted, as: pendingFormat.value, fields: pendingFormat.fields)
     }
 
     func insertText(_ value: Any, replacementRange: NSRange) {
@@ -617,7 +712,7 @@ final class InlinePageView: NSView, @preconcurrency NSTextInputClient {
         }
         if markedText.isEmpty { cancelComposition(); return }
         guard let bytes = bytes(for: base, in: committedText),
-              let edit = engine.beginEdit(activeTarget), edit.replace(bytes, with: markedText),
+              let edit = engine.beginEdit(activeTarget), stageReplacement(edit, bytes, markedText),
               engine.showPreview(edit) else { NSSound.beep(); return }
         composition = Composition(baseRange: base, text: markedText,
                                   previousAnchor: existing?.previousAnchor ?? anchor,
