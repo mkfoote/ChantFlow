@@ -152,6 +152,9 @@ typedef struct {
     const char *image_description;
     /* Opaque UTF-8 source metadata copied into the snapshot. */
     const char *image_metadata;
+    /* Embedded source bytes, copied into the immutable snapshot. */
+    const uint8_t *image_data;
+    size_t image_data_size;
 } CWLayoutItem;
 
 #define CW_CELL_PADDING_X 6.0f
@@ -200,12 +203,20 @@ CWORD_API int cw_document_set_image_description(CWDocument *document, size_t blo
                                                   const char *description);
 CWORD_API int cw_document_set_image_metadata(CWDocument *document, size_t block,
                                                const char *metadata);
+CWORD_API int cw_document_set_image_data(CWDocument *document, size_t block,
+                                          const void *data, size_t size);
 CWORD_API int cw_document_remove_image(CWDocument *document, size_t block);
 CWORD_API size_t cw_document_append_table(CWDocument *document, size_t rows, size_t columns,
                                            const float *column_widths);
 CWORD_API int cw_table_set_cell(CWDocument *document, size_t block_index, size_t row, size_t column,
                                 const char *utf8, CWTextStyle style, CWColor fill);
 CWORD_API int cw_table_set_header_rows(CWDocument *document, size_t block_index, size_t header_rows);
+
+/* Versioned, portable ChantFlow document data. Images set with
+   cw_document_set_image_data are embedded in the result. */
+CWORD_API int cw_document_serialize(const CWDocument *document, void **data, size_t *size);
+CWORD_API CWDocument *cw_document_deserialize(const void *data, size_t size);
+CWORD_API void cw_document_serialized_data_destroy(void *data);
 
 /* Layout objects are immutable snapshots and stay valid until destroyed. */
 CWORD_API CWLayout *cw_document_layout(const CWDocument *document);

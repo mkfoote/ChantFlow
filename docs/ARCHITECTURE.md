@@ -10,6 +10,12 @@ pointers into the mutable model.
 draw items, including copied strings and styles, and remains valid until `cw_layout_destroy`. This
 makes rendering deterministic and gives future background pagination a clean handoff boundary.
 
+`cw_document_serialize` and `cw_document_deserialize` define the persistence boundary. The
+versioned `.cfd` stream uses explicit little-endian fixed-width fields for portability across
+platforms with different enum sizes, struct padding, and `size_t` widths.
+Imported image bytes are owned by the document and embedded in the stream; immutable layout items
+copy those bytes so each frontend can render a loaded image without relying on its original path.
+
 ```text
 User action
     │

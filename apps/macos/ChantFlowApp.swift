@@ -2,6 +2,7 @@ import SwiftUI
 import AppKit
 import CoreText
 import CWordCore
+import UniformTypeIdentifiers
 
 func documentFont(_ style: CWTextStyle) -> CTFont {
     let size = CGFloat(style.font_size)
@@ -42,7 +43,44 @@ struct ChantFlowApp: App {
         }
         .windowStyle(.titleBar)
         .commands {
-            CommandGroup(replacing: .newItem) { }
+            ChantFlowDocumentCommands()
+        }
+    }
+}
+
+private struct EditorCommandTarget: Equatable {
+    let engine: EditorEngine
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.engine === rhs.engine }
+}
+
+private struct EditorCommandTargetKey: FocusedValueKey {
+    typealias Value = EditorCommandTarget
+}
+
+private extension FocusedValues {
+    var editorCommandTarget: EditorCommandTarget? {
+        get { self[EditorCommandTargetKey.self] }
+        set { self[EditorCommandTargetKey.self] = newValue }
+    }
+}
+
+private struct ChantFlowDocumentCommands: Commands {
+    @FocusedValue(\.editorCommandTarget) private var target
+
+    var body: some Commands {
+        CommandGroup(replacing: .newItem) {
+            Button("New") { target?.engine.newDocument() }
+                .keyboardShortcut("n", modifiers: .command)
+            Button("Open…") { target?.engine.chooseDocument() }
+                .keyboardShortcut("o", modifiers: .command)
+        }
+        CommandGroup(replacing: .saveItem) {
+            Button("Save") { _ = target?.engine.saveDocument() }
+                .keyboardShortcut("s", modifiers: .command)
+                .disabled(target == nil)
+            Button("Save As…") { _ = target?.engine.saveDocumentAs() }
+                .keyboardShortcut("s", modifiers: [.command, .shift])
+                .disabled(target == nil)
         }
     }
 }
@@ -63,7 +101,7 @@ enum EditorTextTarget: Hashable {
 
 @MainActor
 final class EditorEngine: ObservableObject {
-    nonisolated(unsafe) private let document: OpaquePointer
+    nonisolated(unsafe) private var document: OpaquePointer
     nonisolated(unsafe) private var layout: OpaquePointer?
     nonisolated(unsafe) private var preview: OpaquePointer?
     @Published private(set) var revision = 0
@@ -71,6 +109,8 @@ final class EditorEngine: ObservableObject {
     @Published private(set) var formatting: InlineFormat?
     @Published private(set) var selectedImage: PageImage?
     @Published private(set) var imageMessage: String?
+    @Published private(set) var documentURL: URL?
+    @Published private(set) var isDirty = false
     private var images: [String: ImageAsset] = [:]
     weak var editor: InlinePageView?
 
@@ -79,7 +119,8 @@ final class EditorEngine: ObservableObject {
         self.document = document
         cw_document_set_text_measurer(document, measureDocumentText)
         buildWelcomeDocument()
-        relayout()
+        relayout(marksDirty: false)
+        isDirty = false
     }
 
     deinit {
@@ -89,6 +130,8 @@ final class EditorEngine: ObservableObject {
     }
 
     private var displayedLayout: OpaquePointer? { preview ?? layout }
+
+    var displayName: String { documentURL?.lastPathComponent ?? "Untitled" }
 
     var pageCount: Int {
         _ = revision
@@ -107,6 +150,137 @@ final class EditorEngine: ObservableObject {
     func item(page: Int, index: Int) -> CWLayoutItem? {
         guard let layout = displayedLayout, let pointer = cw_layout_item(layout, page, index) else { return nil }
         return pointer.pointee
+    }
+
+    func newDocument() {
+        guard confirmReplacingDocument(), let fresh = cw_document_create() else { return }
+        replaceDocument(with: fresh, url: nil, buildWelcome: true)
+    }
+
+    func chooseDocument() {
+        guard confirmReplacingDocument() else { return }
+        let panel = NSOpenPanel()
+        panel.title = "Open ChantFlow Document"
+        panel.allowedContentTypes = [UTType(filenameExtension: "cfd") ?? .data]
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        openDocument(at: url)
+    }
+
+    @discardableResult
+    func saveDocument() -> Bool {
+        guard let documentURL, documentURL.pathExtension.lowercased() == "cfd" else {
+            return saveDocumentAs()
+        }
+        return writeDocument(to: documentURL)
+    }
+
+    @discardableResult
+    func saveDocumentAs() -> Bool {
+        let panel = NSSavePanel()
+        panel.title = "Save ChantFlow Document"
+        panel.allowedContentTypes = [UTType(filenameExtension: "cfd") ?? .data]
+        let name = documentURL?.deletingPathExtension().lastPathComponent ?? "Untitled"
+        panel.nameFieldStringValue = name + ".cfd"
+        guard panel.runModal() == .OK, let url = panel.url else { return false }
+        return writeDocument(to: url)
+    }
+
+    private func openDocument(at url: URL) {
+        do {
+            let data = try Data(contentsOf: url, options: .mappedIfSafe)
+            guard data.count <= 1024 * 1024 * 1024 else { throw CocoaError(.fileReadTooLarge) }
+            let loaded = data.withUnsafeBytes { bytes in
+                cw_document_deserialize(bytes.baseAddress, bytes.count)
+            }
+            guard let loaded else { throw CocoaError(.fileReadCorruptFile) }
+            guard let validation = cw_document_layout(loaded) else {
+                cw_document_destroy(loaded)
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            cw_layout_destroy(validation)
+            replaceDocument(with: loaded, url: url, buildWelcome: false)
+            imageMessage = nil
+        } catch {
+            showDocumentError(title: "Open Document", message: "“\(url.lastPathComponent)” isn’t a valid ChantFlow document.")
+        }
+    }
+
+    private func writeDocument(to url: URL) -> Bool {
+        var pointer: UnsafeMutableRawPointer?
+        var count = 0
+        guard cw_document_serialize(document, &pointer, &count) != 0, let pointer else {
+            showDocumentError(title: "Save Document", message: "The document couldn’t be prepared for saving.")
+            return false
+        }
+        let data = Data(bytes: pointer, count: count)
+        cw_document_serialized_data_destroy(pointer)
+        do {
+            try data.write(to: url, options: .atomic)
+            documentURL = url
+            isDirty = false
+            imageMessage = "Saved \(url.lastPathComponent)"
+            return true
+        } catch {
+            showDocumentError(title: "Save Document", message: "The document couldn’t be saved.")
+            return false
+        }
+    }
+
+    private func confirmReplacingDocument() -> Bool {
+        guard isDirty else { return true }
+        let alert = NSAlert()
+        alert.messageText = "Do you want to save changes to \(displayName)?"
+        alert.informativeText = "Your changes will be lost if you don’t save them."
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Don’t Save")
+        switch alert.runModal() {
+        case .alertFirstButtonReturn: return saveDocument()
+        case .alertThirdButtonReturn: return true
+        default: return false
+        }
+    }
+
+    private func replaceDocument(with replacement: OpaquePointer, url: URL?, buildWelcome: Bool) {
+        if let preview { cw_layout_destroy(preview); self.preview = nil }
+        if let layout { cw_layout_destroy(layout); self.layout = nil }
+        cw_document_destroy(document)
+        document = replacement
+        cw_document_set_text_measurer(document, measureDocumentText)
+        images.removeAll()
+        selectedImage = nil
+        requestedParagraph = nil
+        formatting = nil
+        documentURL = url
+        if buildWelcome { buildWelcomeDocument() }
+        relayout(marksDirty: false)
+        restoreEmbeddedImages()
+        isDirty = false
+    }
+
+    private func restoreEmbeddedImages() {
+        guard let layout else { return }
+        for page in 0..<Int(cw_layout_page_count(layout)) {
+            for index in 0..<Int(cw_layout_item_count(layout, page)) {
+                guard let item = cw_layout_item(layout, page, index)?.pointee,
+                      item.type == CW_ITEM_IMAGE, let bytes = item.image_data,
+                      item.image_data_size > 0 else { continue }
+                let resource = item.resource.map(String.init(cString:)) ?? ""
+                guard images[resource] == nil else { continue }
+                let name = item.image_description.map(String.init(cString:)).flatMap { $0.isEmpty ? nil : $0 }
+                    ?? "Image"
+                images[resource] = ImageAsset(data: Data(bytes: bytes, count: item.image_data_size), name: name)
+            }
+        }
+    }
+
+    private func showDocumentError(title: String, message: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.alertStyle = .warning
+        alert.runModal()
     }
 
     func beginEdit(_ target: EditorTextTarget) -> DocumentTextEdit? {
@@ -232,6 +406,9 @@ final class EditorEngine: ObservableObject {
                 asset.name.withCString { label in cw_document_add_image(document, key, label, options) }
             }
             guard let id = UInt32(exactly: block) else { continue }
+            asset.original.withUnsafeBytes {
+                _ = cw_document_set_image_data(document, block, $0.baseAddress, $0.count)
+            }
             images[token] = asset
             selected = id
         }
@@ -330,6 +507,9 @@ final class EditorEngine: ObservableObject {
         let token = UUID().uuidString
         let block = Int(image.id)
         guard token.withCString({ cw_document_replace_image(document, block, $0) }) != 0 else { return }
+        asset.original.withUnsafeBytes {
+            _ = cw_document_set_image_data(document, block, $0.baseAddress, $0.count)
+        }
         var options = image.options
         let aspect = image.frame.width / image.frame.height
         options.crop_width = Float(min(1, aspect / asset.aspect))
@@ -356,6 +536,9 @@ final class EditorEngine: ObservableObject {
                   metadata.withCString({ cw_document_set_image_metadata(document, Int(block), $0) }) != 0,
                   description.withCString({ cw_document_set_image_description(document, Int(block), $0) }) != 0
             else { return false }
+            asset.original.withUnsafeBytes {
+                _ = cw_document_set_image_data(document, Int(block), $0.baseAddress, $0.count)
+            }
             var options = image.options
             options.height = Float(CGFloat(options.width) / asset.aspect)
             options.crop_x = 0
@@ -384,6 +567,9 @@ final class EditorEngine: ObservableObject {
               metadata.withCString({ cw_document_set_image_metadata(document, created, $0) }) != 0 else {
             if created != .max { _ = cw_document_remove_image(document, created) }
             return false
+        }
+        asset.original.withUnsafeBytes {
+            _ = cw_document_set_image_data(document, created, $0.baseAddress, $0.count)
         }
         images[token] = asset
         imageMessage = nil
@@ -438,18 +624,19 @@ final class EditorEngine: ObservableObject {
         appendTable(welcome: true)
     }
 
-    private func relayout() {
+    private func relayout(marksDirty: Bool = true) {
         guard let updated = cw_document_layout(document) else { return }
-        installLayout(updated)
+        installLayout(updated, marksDirty: marksDirty)
     }
 
-    private func installLayout(_ updated: OpaquePointer) {
+    private func installLayout(_ updated: OpaquePointer, marksDirty: Bool = true) {
         if let preview {
             cw_layout_destroy(preview)
             self.preview = nil
         }
         if let layout { cw_layout_destroy(layout) }
         layout = updated
+        if marksDirty { isDirty = true }
         revision &+= 1
         if let id = selectedImage?.id { selectImage(id) }
     }
@@ -511,6 +698,8 @@ struct EditorView: View {
             .padding(.horizontal, 14)
             .frame(height: 28)
         }
+        .focusedSceneValue(\.editorCommandTarget, EditorCommandTarget(engine: engine))
+        .navigationTitle(engine.displayName + (engine.isDirty ? " — Edited" : ""))
     }
 
     private var formattingBar: some View {

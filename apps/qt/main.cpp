@@ -1,18 +1,27 @@
 #include <QApplication>
+#include <QAction>
+#include <QCloseEvent>
 #include <QColorDialog>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QFileDialog>
+#include <QFile>
+#include <QFileInfo>
 #include <QFont>
 #include <QImage>
+#include <QKeySequence>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMainWindow>
+#include <QMenu>
+#include <QMenuBar>
+#include <QMessageBox>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QSaveFile>
 #include <QStatusBar>
 #include <QTextDocument>
 #include <QToolBar>
@@ -21,6 +30,7 @@
 
 #include <algorithm>
 #include <array>
+#include <climits>
 #include <functional>
 #include <memory>
 #include <utility>
@@ -45,6 +55,39 @@ public:
     DocumentEngine &operator=(const DocumentEngine &) = delete;
 
     const CWLayout *layout() const { return layout_; }
+
+    void reset() {
+        cw_layout_destroy(layout_);
+        cw_document_destroy(document_);
+        layout_ = nullptr;
+        document_ = cw_document_create();
+        buildWelcomeDocument();
+        relayout();
+    }
+
+    bool load(const QByteArray &data) {
+        CWDocument *loaded = cw_document_deserialize(data.constData(), static_cast<size_t>(data.size()));
+        if (!loaded) return false;
+        CWLayout *updated = cw_document_layout(loaded);
+        if (!updated) { cw_document_destroy(loaded); return false; }
+        cw_layout_destroy(layout_);
+        cw_document_destroy(document_);
+        document_ = loaded;
+        layout_ = updated;
+        return true;
+    }
+
+    bool save(QByteArray &result) const {
+        void *data = nullptr;
+        size_t size = 0;
+        if (!cw_document_serialize(document_, &data, &size) || size > INT_MAX) {
+            cw_document_serialized_data_destroy(data);
+            return false;
+        }
+        result = QByteArray(static_cast<const char *>(data), static_cast<int>(size));
+        cw_document_serialized_data_destroy(data);
+        return true;
+    }
 
     CWTextEdit *beginEdit(CWTextTarget target) {
         return cw_text_edit_begin(document_, target);
@@ -72,7 +115,14 @@ public:
 
     void appendImage(const QString &path = QStringLiteral("image-placeholder")) {
         const QByteArray utf8 = path.toUtf8();
-        cw_document_append_image(document_, utf8.constData(), 320.0f, 150.0f, CW_ALIGN_CENTER);
+        const size_t block = cw_document_append_image(document_, utf8.constData(), 320.0f, 150.0f,
+                                                       CW_ALIGN_CENTER);
+        QFile file(path);
+        if (block != SIZE_MAX && file.open(QIODevice::ReadOnly)) {
+            const QByteArray data = file.readAll();
+            if (!data.isEmpty()) cw_document_set_image_data(document_, block, data.constData(),
+                                                             static_cast<size_t>(data.size()));
+        }
         relayout();
     }
 
@@ -238,7 +288,10 @@ private:
             painter.drawRect(rect);
             drawText(painter, item, rect.adjusted(6, 5, -6, -5), true);
         } else if (item.type == CW_ITEM_IMAGE) {
-            const QImage image(QString::fromUtf8(item.resource ? item.resource : ""));
+            QImage image;
+            if (item.image_data && item.image_data_size <= INT_MAX)
+                image.loadFromData(item.image_data, static_cast<int>(item.image_data_size));
+            if (image.isNull()) image.load(QString::fromUtf8(item.resource ? item.resource : ""));
             if (!image.isNull()) {
                 painter.drawImage(rect, image);
             } else {
@@ -261,7 +314,6 @@ private:
 class EditorWindow final : public QMainWindow {
 public:
     EditorWindow() {
-        setWindowTitle(QStringLiteral("ChantFlow"));
         resize(940, 760);
         canvas_ = new DocumentCanvas(&engine_, [this](CWTextTarget target) { editText(target); });
         auto *scroll = new QScrollArea;
@@ -318,12 +370,131 @@ public:
             }
         });
 
+        auto *fileMenu = menuBar()->addMenu(QStringLiteral("&File"));
+        auto *newAction = fileMenu->addAction(QStringLiteral("&New"));
+        newAction->setShortcut(QKeySequence::New);
+        auto *openAction = fileMenu->addAction(QStringLiteral("&Open…"));
+        openAction->setShortcut(QKeySequence::Open);
+        fileMenu->addSeparator();
+        auto *saveAction = fileMenu->addAction(QStringLiteral("&Save"));
+        saveAction->setShortcut(QKeySequence::Save);
+        auto *saveAsAction = fileMenu->addAction(QStringLiteral("Save &As…"));
+        saveAsAction->setShortcut(QKeySequence::SaveAs);
+        connect(newAction, &QAction::triggered, this, [this] { newFile(); });
+        connect(openAction, &QAction::triggered, this, [this] { openFile(); });
+        connect(saveAction, &QAction::triggered, this, [this] { saveFile(); });
+        connect(saveAsAction, &QAction::triggered, this, [this] { saveFileAs(); });
+
         refreshStatus();
+        updateWindowTitle();
+    }
+
+    bool openPath(const QString &path) {
+        QFile file(path);
+        if (!file.open(QIODevice::ReadOnly) || !engine_.load(file.readAll())) {
+            QMessageBox::critical(this, QStringLiteral("Open Document"),
+                                  QStringLiteral("“%1” isn’t a valid ChantFlow document.")
+                                      .arg(QFileInfo(path).fileName()));
+            return false;
+        }
+        currentPath_ = QFileInfo(path).absoluteFilePath();
+        modified_ = false;
+        refreshDocument(false);
+        return true;
+    }
+
+protected:
+    void closeEvent(QCloseEvent *event) override {
+        if (confirmSaveChanges()) event->accept();
+        else event->ignore();
     }
 
 private:
-    void refreshDocument() {
+    static QString fileFilter() {
+        return QStringLiteral("ChantFlow Documents (*.cfd)");
+    }
+
+    static bool hasDocumentSuffix(const QString &path) {
+        return QFileInfo(path).suffix().compare(QStringLiteral("cfd"), Qt::CaseInsensitive) == 0;
+    }
+
+    void setModified(bool modified = true) {
+        modified_ = modified;
+        updateWindowTitle();
+    }
+
+    void updateWindowTitle() {
+        const QString name = currentPath_.isEmpty() ? QStringLiteral("Untitled")
+                                                    : QFileInfo(currentPath_).fileName();
+        setWindowTitle(QStringLiteral("%1[*] — ChantFlow").arg(name));
+        setWindowModified(modified_);
+    }
+
+    bool confirmSaveChanges() {
+        if (!modified_) return true;
+        const auto choice = QMessageBox::warning(
+            this, QStringLiteral("Unsaved Changes"),
+            QStringLiteral("Do you want to save changes to this document?"),
+            QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel, QMessageBox::Save);
+        if (choice == QMessageBox::Cancel) return false;
+        return choice == QMessageBox::Discard || saveFile();
+    }
+
+    void newFile() {
+        if (!confirmSaveChanges()) return;
+        engine_.reset();
+        currentPath_.clear();
+        setModified(false);
+        refreshDocument(false);
+    }
+
+    void openFile() {
+        if (!confirmSaveChanges()) return;
+        const QString path = QFileDialog::getOpenFileName(this, QStringLiteral("Open ChantFlow Document"),
+                                                          QString(), fileFilter());
+        if (!path.isEmpty()) openPath(path);
+    }
+
+    bool saveFile() {
+        return hasDocumentSuffix(currentPath_) ? writeFile(currentPath_) : saveFileAs();
+    }
+
+    bool saveFileAs() {
+        QFileDialog dialog(this, QStringLiteral("Save ChantFlow Document"),
+                           QFileInfo(currentPath_).path(), fileFilter());
+        dialog.setAcceptMode(QFileDialog::AcceptSave);
+        dialog.setFileMode(QFileDialog::AnyFile);
+        dialog.setDefaultSuffix(QStringLiteral("cfd"));
+        const QString name = currentPath_.isEmpty() ? QStringLiteral("Untitled")
+                                                    : QFileInfo(currentPath_).completeBaseName();
+        dialog.selectFile(name + QStringLiteral(".cfd"));
+        while (dialog.exec() == QDialog::Accepted) {
+            const QString path = dialog.selectedFiles().constFirst();
+            if (hasDocumentSuffix(path)) return writeFile(path);
+            QMessageBox::warning(this, QStringLiteral("Save Document"),
+                                 QStringLiteral("ChantFlow documents use the .cfd extension."));
+        }
+        return false;
+    }
+
+    bool writeFile(const QString &path) {
+        QByteArray data;
+        QSaveFile file(path);
+        if (!engine_.save(data) || !file.open(QIODevice::WriteOnly) || file.write(data) != data.size() ||
+            !file.commit()) {
+            QMessageBox::critical(this, QStringLiteral("Save Document"),
+                                  QStringLiteral("The document couldn’t be saved."));
+            return false;
+        }
+        currentPath_ = QFileInfo(path).absoluteFilePath();
+        setModified(false);
+        statusBar()->showMessage(QStringLiteral("Saved %1").arg(QFileInfo(path).fileName()), 3000);
+        return true;
+    }
+
+    void refreshDocument(bool modified = true) {
         canvas_->documentChanged();
+        if (modified) setModified();
         refreshStatus();
     }
 
@@ -378,6 +549,8 @@ private:
     QLineEdit *edit_ = nullptr;
     QToolButton *bold_ = nullptr;
     QColor textColor_{30, 30, 35};
+    QString currentPath_;
+    bool modified_ = false;
 };
 
 } // namespace
@@ -387,6 +560,7 @@ int main(int argc, char **argv) {
     QApplication::setApplicationName(QStringLiteral("ChantFlow"));
     QApplication::setOrganizationName(QStringLiteral("ChantFlow Project"));
     EditorWindow window;
+    if (argc > 1) window.openPath(QString::fromLocal8Bit(argv[1]));
     window.show();
     return application.exec();
 }
