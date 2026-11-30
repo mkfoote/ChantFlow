@@ -1,0 +1,3 @@
+[submodule "gregorio"]
+	path = gregorio
+	url = https://github.com/gregorio-project/gregorio

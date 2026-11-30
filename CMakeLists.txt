@@ -8,6 +8,9 @@ add_library(cword_core STATIC
     core/src/cword.c
 )
 target_include_directories(cword_core PUBLIC core/include)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(cword_core PUBLIC m)
+endif()
 target_compile_features(cword_core PUBLIC c_std_11)
 set_target_properties(cword_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 

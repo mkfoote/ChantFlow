@@ -381,6 +381,152 @@ static void test_cell_formatting_and_typing_style(void) {
     cw_document_destroy(document);
 }
 
+static const CWLayoutItem *find_item(const CWLayout *layout, size_t block, size_t *found_page) {
+    for (size_t page = 0; page < cw_layout_page_count(layout); ++page) {
+        for (size_t index = 0; index < cw_layout_item_count(layout, page); ++index) {
+            const CWLayoutItem *item = cw_layout_item(layout, page, index);
+            if (item->block_index != block) continue;
+            if (found_page) *found_page = page;
+            return item;
+        }
+    }
+    return NULL;
+}
+
+static void test_image_flow_and_transforms(void) {
+    CWDocument *document = cw_document_create();
+    cw_document_set_page_setup(document, (CWPageSetup){360, 200, 20, 20, 20, 20});
+    size_t paragraph = cw_document_append_paragraph(document, CW_ALIGN_LEFT, 0, 0);
+    CWTextStyle style = cw_text_style_default();
+    assert(cw_paragraph_append_text(document, paragraph,
+        "One two three four five six seven eight nine ten eleven twelve thirteen fourteen "
+        "fifteen sixteen seventeen eighteen nineteen twenty.", style));
+    size_t table = cw_document_append_table(document, 1, 1, NULL);
+    CWImageOptions options = cw_image_options_default(50, 80);
+    options.x = 150; options.y = 45; options.rotation = 90; options.spacing = 5;
+    options.placement = CW_IMAGE_ON_PAGE;
+    options.wrap = CW_IMAGE_AROUND;
+    options.crop_x = 0.2f; options.crop_width = 0.8f;
+    options.opacity = 0.5f;
+    size_t image = cw_document_add_image(document, "picture", "An accessible caption", options);
+    assert(image != SIZE_MAX);
+    CWLayout *around = cw_document_layout(document);
+    const CWLayoutItem *picture = find_item(around, image, NULL);
+    assert(picture && picture->image_bounds.width > picture->image_bounds.height);
+    assert(picture->image.crop_x == 0.2f && picture->image.opacity == 0.5f);
+    assert(strcmp(picture->image_description, "An accessible caption") == 0);
+    assert(strcmp(picture->image_metadata, "") == 0);
+    assert(cw_document_set_image_metadata(document, image,
+        "{\"type\":\"gabc\",\"source\":\"(c4) A(f)men.(f.)\"}"));
+    CWRect box = picture->image_bounds;
+    int left = 0, right = 0;
+    for (size_t index = 0; index < cw_layout_item_count(around, 0); ++index) {
+        const CWLayoutItem *item = cw_layout_item(around, 0, index);
+        if (item->type != CW_ITEM_TEXT || item->width < 1 ||
+            item->y + item->height <= box.y - options.spacing ||
+            item->y >= box.y + box.height + options.spacing) continue;
+        if (item->x + item->width <= box.x - options.spacing + 0.001f) left = 1;
+        else if (item->x >= box.x + box.width + options.spacing - 0.001f) right = 1;
+        else assert(!"text overlaps the wrapped image");
+    }
+    assert(left && right);
+    size_t table_page;
+    const CWLayoutItem *cell = find_item(around, table, &table_page);
+    assert(cell && (table_page > 0 || cell->y >= box.y + box.height + options.spacing));
+
+    options.wrap = CW_IMAGE_ABOVE_BELOW;
+    assert(cw_document_set_image_options(document, image, options));
+    CWLayout *stacked = cw_document_layout(document);
+    assert(strcmp(find_item(stacked, image, NULL)->image_metadata,
+        "{\"type\":\"gabc\",\"source\":\"(c4) A(f)men.(f.)\"}") == 0);
+    for (size_t index = 0; index < cw_layout_item_count(stacked, 0); ++index) {
+        const CWLayoutItem *item = cw_layout_item(stacked, 0, index);
+        if (item->type != CW_ITEM_TEXT) continue;
+        assert(item->y + item->height <= box.y - options.spacing + 0.001f ||
+               item->y >= box.y + box.height + options.spacing - 0.001f);
+    }
+    options.wrap = CW_IMAGE_BEHIND;
+    assert(cw_document_set_image_options(document, image, options));
+    assert(cw_document_replace_image(document, image, "replacement"));
+    CWLayout *behind = cw_document_layout(document);
+    assert(strcmp(find_item(behind, image, NULL)->resource, "replacement") == 0);
+    assert(strstr(find_item(behind, image, NULL)->image_metadata, "\"type\":\"gabc\"") != NULL);
+    assert(strcmp(picture->resource, "picture") == 0);
+    assert(cw_document_remove_image(document, image));
+    CWLayout *removed = cw_document_layout(document);
+    assert(!find_item(removed, image, NULL));
+    assert(find_item(removed, paragraph, NULL) && find_item(removed, table, NULL));
+    cw_layout_destroy(removed);
+    cw_layout_destroy(behind);
+    cw_layout_destroy(stacked);
+    cw_layout_destroy(around);
+    cw_document_destroy(document);
+}
+
+static void test_fixed_and_text_anchored_images(void) {
+    CWDocument *document = cw_document_create();
+    cw_document_set_page_setup(document, (CWPageSetup){300, 140, 10, 10, 10, 10});
+    CWTextStyle style = cw_text_style_default();
+    size_t preceding = cw_document_append_paragraph(document, CW_ALIGN_LEFT, 0, 0);
+    assert(cw_paragraph_append_text(document, preceding, "Earlier text", style));
+    size_t anchor = cw_document_append_paragraph(document, CW_ALIGN_LEFT, 0, 0);
+    assert(cw_paragraph_append_text(document, anchor, "Image anchor paragraph", style));
+    CWImageOptions options = cw_image_options_default(55, 40);
+    options.x = 180; options.y = 0;
+    options.placement = CW_IMAGE_WITH_TEXT; options.wrap = CW_IMAGE_AROUND; options.anchor = anchor;
+    size_t linked = cw_document_add_image(document, "linked", "", options);
+    options.placement = CW_IMAGE_ON_PAGE; options.wrap = CW_IMAGE_IN_FRONT; options.page = 0;
+    size_t fixed = cw_document_add_image(document, "fixed", "", options);
+    CWLayout *before = cw_document_layout(document);
+    size_t image_page;
+    assert(find_item(before, linked, &image_page) && image_page == 0);
+    CWTextEdit *edit = cw_text_edit_begin(document, (CWTextTarget){CW_ITEM_TEXT, (uint32_t)preceding, 0, 0});
+    assert(edit && cw_text_edit_update(edit, "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12"));
+    CWLayout *after = cw_text_edit_commit(edit);
+    size_t text_page;
+    assert(find_item(after, anchor, &text_page) && text_page > 0);
+    assert(find_item(after, linked, &image_page) && image_page == text_page);
+    assert(find_item(after, fixed, &image_page) && image_page == 0);
+    cw_text_edit_destroy(edit);
+    cw_layout_destroy(after);
+    cw_layout_destroy(before);
+    cw_document_destroy(document);
+}
+
+static void test_inline_images_follow_exact_text_edits(void) {
+    CWDocument *document = cw_document_create();
+    size_t paragraph = cw_document_append_paragraph(document, CW_ALIGN_LEFT, 0, 0);
+    CWTextStyle style = cw_text_style_default();
+    assert(cw_paragraph_append_text(document, paragraph, "éabc", style));
+    CWImageOptions options = cw_image_options_default(60, 40);
+    options.placement = CW_IMAGE_INLINE;
+    options.anchor = paragraph;
+    options.anchor_offset = 1;
+    assert(cw_document_add_image(document, "invalid", "", options) == SIZE_MAX);
+    options.anchor_offset = 3;
+    size_t image = cw_document_add_image(document, "inline", "Inline image", options);
+    assert(image != SIZE_MAX);
+    CWLayout *before = cw_document_layout(document);
+    const CWLayoutItem *old_image = find_item(before, image, NULL);
+    assert(old_image && old_image->image.anchor_offset == 3);
+    assert(cw_layout_item(before, 0, 0)->x < old_image->x);
+    assert(cw_layout_item(before, 0, 3)->x >= old_image->x + old_image->width - 0.001f);
+
+    CWTextEdit *edit = cw_text_edit_begin(document, (CWTextTarget){CW_ITEM_TEXT, (uint32_t)paragraph, 0, 0});
+    assert(edit && cw_text_edit_replace(edit, 0, 0, "🦋 "));
+    CWLayout *preview = cw_text_edit_preview(edit);
+    assert(find_item(preview, image, NULL)->image.anchor_offset == 8);
+    assert(cw_document_image_options(document, image, &options) && options.anchor_offset == 3);
+    CWLayout *committed = cw_text_edit_commit(edit);
+    assert(find_item(committed, image, NULL)->image.anchor_offset == 8);
+    assert(cw_document_image_options(document, image, &options) && options.anchor_offset == 8);
+    cw_layout_destroy(committed);
+    cw_layout_destroy(preview);
+    cw_text_edit_destroy(edit);
+    cw_layout_destroy(before);
+    cw_document_destroy(document);
+}
+
 int main(void) {
     test_rich_document_layout();
     test_editing_and_pagination();
@@ -390,6 +536,9 @@ int main(void) {
     test_inline_cell_wrap_and_continuation();
     test_range_formatting_preserves_runs();
     test_cell_formatting_and_typing_style();
+    test_image_flow_and_transforms();
+    test_fixed_and_text_anchored_images();
+    test_inline_images_follow_exact_text_edits();
     puts("cword_core_tests: all tests passed");
     return 0;
 }

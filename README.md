@@ -17,6 +17,21 @@ highlight to selected text. With a collapsed selection, changes apply to what yo
 Alignment applies to the active paragraph or table cell. Use Command-B, Command-I, and Command-U
 for the corresponding character styles.
 
+Add images with the Image button, paste them from the clipboard, or drag supported image files
+onto the page. Select an image to move it, resize it by a corner, or open Image Options. The aspect
+ratio stays locked by default. Hold Shift while dragging a corner to temporarily flip that setting.
+Images can stay on a page, move with a nearby paragraph, sit inline at a text position, or take up
+their own space in the text flow. Around and Above & Below wrap modes change pagination on drop.
+Use Option-click to select an image behind text. Image Options also provides crop, masks, rotation,
+flip, color adjustments, opacity, borders, shadows, stacking order, descriptions, replacement, and
+original-file export. Image data is retained for the current editing session.
+
+Use GABC to open a dedicated chant editor with a live score preview. A chant can be opened from or
+saved to a `.gabc` file, then inserted into the word-processing document as a PNG. The image keeps a
+versioned copy of its GABC source in document metadata, so selecting it exposes Edit GABC and allows
+the score to be revised without starting over. Rendering is local and uses the Exsurge approach from
+the Source & Summit legacy editor with the syntax implemented by the included Gregorio project.
+
 ## Repository layout
 
 ```text

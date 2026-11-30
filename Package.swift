@@ -18,7 +18,8 @@ let package = Package(
         .executableTarget(
             name: "CWordMac",
             dependencies: ["CWordCore"],
-            path: "apps/macos"
+            path: "apps/macos",
+            resources: [.process("Resources")]
         )
     ]
 )

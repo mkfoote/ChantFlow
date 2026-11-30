@@ -1,0 +1,141 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="color-scheme" content="light">
+  <script src="exsurge.min.js"></script>
+  <style>
+    html, body { margin: 0; min-height: 100%; background: #fff; color: #111; }
+    body { padding: 18px; box-sizing: border-box; font-family: -apple-system, sans-serif; }
+    #score { margin: 0 auto; }
+    #error { color: #a12622; font-size: 13px; white-space: pre-wrap; }
+    svg { display: block; overflow: visible; }
+  </style>
+</head>
+<body>
+  <div id="error"></div>
+  <div id="score"></div>
+  <script>
+    let renderGeneration = 0;
+
+    function splitSource(text) {
+      const marker = /^%%\s*$/m.exec(text);
+      if (!marker) throw new Error("Add a %% line between the GABC header and score.");
+      const headerText = text.slice(0, marker.index);
+      const header = {};
+      headerText.split(/\r?\n/).forEach(line => {
+        const match = /^\s*([\w-]+)\s*:\s*(.*?)\s*;\s*$/.exec(line);
+        if (match) header[match[1].toLowerCase()] = match[2];
+      });
+      return { header, gabc: text.slice(marker.index + marker[0].length) };
+    }
+
+    // Compatibility translations used by the Source & Summit legacy editor.
+    function gabcToExsurge(gabc) {
+      return gabc.replace(/(<b>[^<]+)<sp>'(?:oe|œ)<\/sp>/g, '$1œ</b>\u0301<b>')
+        .replace(/<v>\\([VRAvra])bar<\/v>/g, '$1/.')
+        .replace(/<sp>([VRAvra])\/<\/sp>\.?/g, '$1/.')
+        .replace(/<b><\/b>/g, '')
+        .replace(/<sp>'(?:ae|æ)<\/sp>/g, 'ǽ')
+        .replace(/<sp>'(?:oe|œ)<\/sp>/g, 'œ́')
+        .replace(/<v>\\greheightstar<\/v>/g, '*')
+        .replace(/<\/?sc>/g, '%')
+        .replace(/<\/?b>/g, '*')
+        .replace(/<\/?i>/g, '_')
+        .replace(/(\s)_([^\s*]+)_(\(\))?(\s)/g, '$1^_$2_^$3$4')
+        .replace(/(\([cf][1-4]\)|\s)(\d+\.)(\s\S)/g, '$1^$2^$3');
+    }
+
+    function chantContext() {
+      const context = new exsurge.ChantContext(exsurge.TextMeasuringStrategy.Canvas);
+      context.condenseLineAmount = 1;
+      context.setGlyphScaling(1 / 16);
+      context.textColor = '#111';
+      context.staffLineColor = context.neumeLineColor = context.dividerLineColor = '#111';
+      context.negativeFillColor = '#fff';
+      context.setFont("'Palatino', 'Times New Roman', serif", 19.2 / 0.9);
+      context.spaceBetweenSystems = 0;
+      context.textStyles.dropCap.size = 64;
+      context.textStyles.annotation.size = 12.8;
+      context.minLyricWordSpacing *= 0.7;
+      context.accidentalSpaceMultiplier = 1.5;
+      context.setRubricColor('#c00');
+      return context;
+    }
+
+    function notify(message) {
+      window.webkit.messageHandlers.preview.postMessage(message);
+    }
+
+    function renderGabc(text, width) {
+      const generation = ++renderGeneration;
+      const scoreElement = document.getElementById('score');
+      const errorElement = document.getElementById('error');
+      errorElement.textContent = '';
+      try {
+        const parsed = splitSource(text);
+        const gabc = gabcToExsurge(parsed.gabc);
+        const context = chantContext();
+        const mappings = exsurge.Gabc.createMappingsFromSource(context, gabc);
+        const useInitial = parsed.header['initial-style'] !== '0';
+        const score = new exsurge.ChantScore(context, mappings, useInitial);
+        if (useInitial && parsed.header.annotation) {
+          score.annotation = new exsurge.Annotations(context, '%' + parsed.header.annotation + '%');
+        }
+        score.titles.setTextLeft(context, parsed.header['user-notes'] || null);
+        score.titles.setTextRight(context, parsed.header.commentary || null);
+        score.performLayoutAsync(context, function() {
+          if (generation !== renderGeneration) return;
+          score.layoutChantLines(context, Math.max(240, width), function() {
+            if (generation !== renderGeneration) return;
+            const svg = score.createSvgNode(context);
+            svg.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+            svg.removeAttribute('viewBox');
+            scoreElement.style.width = Math.max(240, width) + 'px';
+            scoreElement.replaceChildren(svg);
+            notify({ok: true});
+          });
+        });
+      } catch (error) {
+        const message = error && error.message ? error.message : String(error);
+        errorElement.textContent = message;
+        notify({ok: false, error: message});
+      }
+    }
+
+    async function exportPNG() {
+      const svg = document.querySelector('#score svg');
+      if (!svg) throw new Error('Render a valid score before saving.');
+      const clone = svg.cloneNode(true);
+      clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+      const bounds = svg.getBoundingClientRect();
+      const width = Math.max(1, Math.ceil(bounds.width));
+      const height = Math.max(1, Math.ceil(bounds.height));
+      clone.setAttribute('width', width);
+      clone.setAttribute('height', height);
+      const blob = new Blob([new XMLSerializer().serializeToString(clone)], {type: 'image/svg+xml'});
+      const url = URL.createObjectURL(blob);
+      try {
+        const image = new Image();
+        await new Promise((resolve, reject) => {
+          image.onload = resolve;
+          image.onerror = () => reject(new Error('The chant SVG could not be rasterized.'));
+          image.src = url;
+        });
+        const scale = 2;
+        const canvas = document.createElement('canvas');
+        canvas.width = width * scale;
+        canvas.height = height * scale;
+        const graphics = canvas.getContext('2d');
+        graphics.fillStyle = '#fff';
+        graphics.fillRect(0, 0, canvas.width, canvas.height);
+        graphics.scale(scale, scale);
+        graphics.drawImage(image, 0, 0, width, height);
+        return canvas.toDataURL('image/png');
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    }
+  </script>
+</body>
+</html>

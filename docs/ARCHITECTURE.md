@@ -49,3 +49,8 @@ Editing should evolve around transaction objects so a single user gesture is one
 Selection endpoints should use `(block, UTF-8 byte offset, affinity)` and layout snapshots should
 publish hit-test clusters. Persistence should use a versioned package containing a compact document
 manifest plus embedded resources rather than storing absolute image paths.
+
+Generated images may carry opaque UTF-8 metadata in the document model and layout snapshots. The
+macOS GABC editor stores a versioned JSON envelope there to retain the chant source alongside its
+PNG; the core does not interpret it. This keeps generated-source ownership in the frontend without
+making the shared pagination engine format-specific.

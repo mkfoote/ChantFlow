@@ -69,6 +69,9 @@ final class EditorEngine: ObservableObject {
     @Published private(set) var revision = 0
     @Published private(set) var requestedParagraph: UInt32?
     @Published private(set) var formatting: InlineFormat?
+    @Published private(set) var selectedImage: PageImage?
+    @Published private(set) var imageMessage: String?
+    private var images: [String: ImageAsset] = [:]
     weak var editor: InlinePageView?
 
     init() {
@@ -136,6 +139,7 @@ final class EditorEngine: ObservableObject {
     }
 
     func appendParagraph() {
+        selectImage(nil)
         var style = cw_text_style_default()
         style.font_size = 13
         let paragraph = cw_document_append_paragraph(document, CW_ALIGN_LEFT, 4, 12)
@@ -176,21 +180,238 @@ final class EditorEngine: ObservableObject {
         relayout()
     }
 
-    func appendImage(_ path: String = "image-placeholder") {
-        path.withCString { resource in
-            _ = cw_document_append_image(document, resource, 320, 150, CW_ALIGN_CENTER)
+    func imageAsset(_ resource: String) -> ImageAsset? { images[resource] }
+
+    var selectedImageIsGABC: Bool {
+        selectedImage.flatMap { GABCImageMetadata.source(from: $0.metadata) } != nil
+    }
+
+    func openGABCEditor(editingSelectedImage: Bool = false) {
+        let image = editingSelectedImage && selectedImageIsGABC ? selectedImage : nil
+        GABCEditorWindows.open(for: self, image: image)
+    }
+
+    func selectImage(_ id: UInt32?) {
+        guard let id else {
+            if selectedImage != nil { selectedImage = nil }
+            return
+        }
+        for page in 0..<pageCount {
+            for index in 0..<itemCount(page: page) {
+                if let item = item(page: page, index: index), item.type == CW_ITEM_IMAGE,
+                   item.block_index == id {
+                    selectedImage = PageImage(item, page: page)
+                    return
+                }
+            }
+        }
+        selectedImage = nil
+    }
+
+    func importImages(_ assets: [ImageAsset], at location: ImageDropLocation?, standalone: Bool = false) -> Bool {
+        guard !assets.isEmpty else {
+            imageMessage = "No supported images found."
+            return false
+        }
+        var selected: UInt32?
+        for (index, asset) in assets.enumerated() {
+            let available = CGFloat(pageSetup.width - pageSetup.margin_left - pageSetup.margin_right)
+            let width = min(available * 0.44, CGFloat(asset.pixels.width), 240)
+            var options = cw_image_options_default(Float(width), Float(width / asset.aspect))
+            if let location {
+                let offset = CGFloat(index) * 16
+                let point = CGPoint(x: location.point.x + offset, y: location.point.y + offset)
+                let destination = ImageDropLocation(page: location.page, point: point,
+                                                    anchor: location.anchor, anchorY: location.anchorY)
+                destination.position(&options, placement: standalone || location.anchor == nil
+                                     ? CW_IMAGE_ON_PAGE : CW_IMAGE_WITH_TEXT)
+                options.wrap = CW_IMAGE_AROUND
+            }
+            let token = UUID().uuidString
+            let block = token.withCString { key in
+                asset.name.withCString { label in cw_document_add_image(document, key, label, options) }
+            }
+            guard let id = UInt32(exactly: block) else { continue }
+            images[token] = asset
+            selected = id
+        }
+        guard let selected else {
+            imageMessage = "The image couldn’t be added."
+            return false
+        }
+        imageMessage = nil
+        relayout()
+        selectImage(selected)
+        return true
+    }
+
+    func updateSelectedImage(_ options: CWImageOptions) {
+        guard let image = selectedImage else { return }
+        let block = Int(image.id)
+        var previous = CWImageOptions()
+        guard cw_document_image_options(document, block, &previous) != 0,
+              cw_document_set_image_options(document, block, options) != 0 else { return }
+        guard let updated = cw_document_layout(document) else {
+            _ = cw_document_set_image_options(document, block, previous)
+            imageMessage = "The image change couldn’t be applied."
+            return
+        }
+        installLayout(updated)
+    }
+
+    func describeSelectedImage(_ description: String) {
+        guard let image = selectedImage, !description.utf8.contains(0) else { return }
+        if description.withCString({ cw_document_set_image_description(document, Int(image.id), $0) }) != 0 {
+            relayout()
+        }
+    }
+
+    func deleteSelectedImage() {
+        guard let image = selectedImage, cw_document_remove_image(document, Int(image.id)) != 0 else { return }
+        images.removeValue(forKey: image.resource)
+        selectImage(nil)
+        relayout()
+    }
+
+    func moveSelectedImageLayer(by direction: Int) {
+        guard let image = selectedImage else { return }
+        var siblings = (0..<itemCount(page: image.page)).compactMap { index -> PageImage? in
+            guard let item = item(page: image.page, index: index), item.type == CW_ITEM_IMAGE else { return nil }
+            let candidate = PageImage(item, page: image.page)
+            return candidate.behindText == image.behindText ? candidate : nil
+        }.sorted {
+            $0.options.layer == $1.options.layer ? $0.id < $1.id : $0.options.layer < $1.options.layer
+        }
+        guard let index = siblings.firstIndex(where: { $0.id == image.id }),
+              siblings.indices.contains(index + direction) else { return }
+        siblings.swapAt(index, index + direction)
+        for (index, candidate) in siblings.enumerated() {
+            var options = candidate.options
+            options.layer = Int32(clamping: index)
+            _ = cw_document_set_image_options(document, Int(candidate.id), options)
         }
         relayout()
     }
 
-    func chooseImage() {
-        let panel = NSOpenPanel()
-        panel.title = "Choose an image"
-        panel.allowedContentTypes = [.image]
-        panel.allowsMultipleSelection = false
-        if panel.runModal() == .OK, let path = panel.url?.path {
-            appendImage(path)
+    func saveOriginalImage() {
+        guard let image = selectedImage, let asset = imageAsset(image.resource) else { return }
+        let panel = NSSavePanel()
+        panel.title = "Save Original Image"
+        if let type = asset.type { panel.allowedContentTypes = [type] }
+        panel.nameFieldStringValue = asset.name + (asset.type?.preferredFilenameExtension.map { "." + $0 } ?? "")
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try asset.original.write(to: url, options: .atomic)
+            imageMessage = nil
+        } catch {
+            imageMessage = "The original image couldn’t be saved."
         }
+    }
+
+    func chooseImage(replacing: Bool = false) {
+        let location = editor?.imageInsertionLocation()
+        let panel = NSOpenPanel()
+        panel.title = replacing ? "Replace Image" : "Add Images"
+        panel.allowedContentTypes = [.image]
+        panel.allowsMultipleSelection = !replacing
+        guard panel.runModal() == .OK else { return }
+        let assets = panel.urls.compactMap(ImageAsset.init(url:))
+        if replacing, let asset = assets.first, let selected = selectedImage {
+            replaceImage(selected, asset: asset)
+        } else if !replacing {
+            editor?.prepareImageSelection()
+            _ = importImages(assets, at: location)
+        } else {
+            imageMessage = "The replacement couldn’t be opened."
+        }
+    }
+
+    private func replaceImage(_ image: PageImage, asset: ImageAsset) {
+        let token = UUID().uuidString
+        let block = Int(image.id)
+        guard token.withCString({ cw_document_replace_image(document, block, $0) }) != 0 else { return }
+        var options = image.options
+        let aspect = image.frame.width / image.frame.height
+        options.crop_width = Float(min(1, aspect / asset.aspect))
+        options.crop_height = Float(min(1, asset.aspect / aspect))
+        options.crop_x = (1 - options.crop_width) / 2
+        options.crop_y = (1 - options.crop_height) / 2
+        _ = cw_document_set_image_options(document, block, options)
+        images[token] = asset
+        images.removeValue(forKey: image.resource)
+        imageMessage = nil
+        relayout()
+    }
+
+    func saveGABCImage(png: Data, source: String, replacing block: UInt32?) -> Bool {
+        guard !source.utf8.contains(0),
+              let asset = ImageAsset(data: png, name: chantName(in: source)),
+              let metadata = GABCImageMetadata(source: source).encoded else { return false }
+        let token = UUID().uuidString
+        let description = "Gregorian chant: \(asset.name)"
+
+        if let block, let image = pageImage(id: block) {
+            let updated = token.withCString { cw_document_replace_image(document, Int(block), $0) }
+            guard updated != 0,
+                  metadata.withCString({ cw_document_set_image_metadata(document, Int(block), $0) }) != 0,
+                  description.withCString({ cw_document_set_image_description(document, Int(block), $0) }) != 0
+            else { return false }
+            var options = image.options
+            options.height = Float(CGFloat(options.width) / asset.aspect)
+            options.crop_x = 0
+            options.crop_y = 0
+            options.crop_width = 1
+            options.crop_height = 1
+            guard cw_document_set_image_options(document, Int(block), options) != 0 else { return false }
+            images[token] = asset
+            images.removeValue(forKey: image.resource)
+            imageMessage = nil
+            relayout()
+            selectImage(block)
+            return true
+        }
+
+        let available = CGFloat(pageSetup.width - pageSetup.margin_left - pageSetup.margin_right)
+        let width = min(available, max(180, CGFloat(asset.pixels.width) * 0.375))
+        var options = cw_image_options_default(Float(width), Float(width / asset.aspect))
+        options.placement = CW_IMAGE_IN_FLOW
+        options.wrap = CW_IMAGE_ABOVE_BELOW
+        options.alignment = CW_ALIGN_CENTER
+        let created = token.withCString { key in
+            description.withCString { label in cw_document_add_image(document, key, label, options) }
+        }
+        guard let id = UInt32(exactly: created),
+              metadata.withCString({ cw_document_set_image_metadata(document, created, $0) }) != 0 else {
+            if created != .max { _ = cw_document_remove_image(document, created) }
+            return false
+        }
+        images[token] = asset
+        imageMessage = nil
+        relayout()
+        selectImage(id)
+        return true
+    }
+
+    private func pageImage(id: UInt32) -> PageImage? {
+        for page in 0..<pageCount {
+            for index in 0..<itemCount(page: page) {
+                guard let item = item(page: page, index: index), item.type == CW_ITEM_IMAGE,
+                      item.block_index == id else { continue }
+                return PageImage(item, page: page)
+            }
+        }
+        return nil
+    }
+
+    private func chantName(in source: String) -> String {
+        for line in source.split(whereSeparator: \Character.isNewline) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard trimmed.lowercased().hasPrefix("name:") else { continue }
+            let name = trimmed.dropFirst(5).trimmingCharacters(in: .whitespaces)
+                .trimmingCharacters(in: CharacterSet(charactersIn: ";"))
+            if !name.isEmpty { return name }
+        }
+        return "Chant"
     }
 
     private func buildWelcomeDocument() {
@@ -230,6 +451,7 @@ final class EditorEngine: ObservableObject {
         if let layout { cw_layout_destroy(layout) }
         layout = updated
         revision &+= 1
+        if let id = selectedImage?.id { selectImage(id) }
     }
 
 }
@@ -270,6 +492,7 @@ final class DocumentTextEdit {
 
 struct EditorView: View {
     @StateObject private var engine = EditorEngine()
+    @State private var showsImageOptions = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -280,7 +503,8 @@ struct EditorView: View {
             HStack {
                 Text("\(engine.pageCount) \(engine.pageCount == 1 ? "page" : "pages")")
                 Spacer()
-                Text("Click text to edit")
+                Text(engine.imageMessage ?? (engine.selectedImage == nil ? "Click text to edit" :
+                                             "Drag to move · Drag a corner to resize"))
             }
             .font(.caption)
             .foregroundStyle(.secondary)
@@ -291,13 +515,32 @@ struct EditorView: View {
 
     private var formattingBar: some View {
         HStack(spacing: 10) {
-            CharacterFormatBar(format: engine.formatting ?? InlineFormat()) { engine.editor?.applyFormat($0) }
-                .disabled(engine.formatting == nil)
+            if engine.selectedImage != nil {
+                if engine.selectedImageIsGABC {
+                    Button("Edit GABC", systemImage: "music.note.list") {
+                        engine.openGABCEditor(editingSelectedImage: true)
+                    }
+                }
+                Button("Image Options", systemImage: "slider.horizontal.3") { showsImageOptions.toggle() }
+                    .popover(isPresented: $showsImageOptions, arrowEdge: .bottom) {
+                        ImageInspector(engine: engine)
+                    }
+                Button("Rotate", systemImage: "rotate.right") {
+                    if var options = engine.selectedImage?.options {
+                        options.rotation = (options.rotation + 90).truncatingRemainder(dividingBy: 360)
+                        engine.updateSelectedImage(options)
+                    }
+                }
+            } else {
+                CharacterFormatBar(format: engine.formatting ?? InlineFormat()) { engine.editor?.applyFormat($0) }
+                    .disabled(engine.formatting == nil)
+            }
             Divider().frame(height: 22)
             Button("Paragraph", systemImage: "paragraphsign") { engine.appendParagraph() }
                 .keyboardShortcut(.return, modifiers: [.command])
             Button("Table", systemImage: "tablecells") { engine.appendTable() }
             Button("Image", systemImage: "photo") { engine.chooseImage() }
+            Button("GABC", systemImage: "music.note.list") { engine.openGABCEditor() }
             Spacer()
         }
         .buttonStyle(.bordered)

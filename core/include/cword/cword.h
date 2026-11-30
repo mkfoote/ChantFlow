@@ -75,6 +75,49 @@ typedef enum {
     CW_ITEM_TABLE_CELL
 } CWLayoutItemType;
 
+typedef enum {
+    CW_IMAGE_IN_FLOW,
+    CW_IMAGE_ON_PAGE,
+    CW_IMAGE_WITH_TEXT,
+    CW_IMAGE_INLINE
+} CWImagePlacement;
+
+typedef enum {
+    CW_IMAGE_ABOVE_BELOW,
+    CW_IMAGE_AROUND,
+    CW_IMAGE_IN_FRONT,
+    CW_IMAGE_BEHIND
+} CWImageWrap;
+
+typedef enum {
+    CW_IMAGE_MASK_RECTANGLE,
+    CW_IMAGE_MASK_ROUNDED,
+    CW_IMAGE_MASK_OVAL
+} CWImageMask;
+
+typedef struct {
+    float width, height;
+    /* Page-relative x. y is page-relative or an offset below the anchor. */
+    float x, y;
+    float spacing, rotation, opacity;
+    /* Visible rectangle in normalized source coordinates, from the top left. */
+    float crop_x, crop_y, crop_width, crop_height;
+    CWImagePlacement placement;
+    CWImageWrap wrap;
+    CWAlignment alignment;
+    size_t page, anchor; /* SIZE_MAX means no text anchor. */
+    size_t anchor_offset; /* Inline positions use a UTF-8 byte offset in the anchor paragraph. */
+    int32_t layer;
+    uint8_t lock_aspect, flip_x, flip_y;
+    float border_width;
+    CWColor border_color;
+    uint8_t shadow;
+    CWImageMask mask;
+    float brightness, contrast, saturation;
+} CWImageOptions;
+
+typedef struct { float x, y, width, height; } CWRect;
+
 typedef struct {
     size_t offset, length;
     float x, width; /* Relative to the start of the cell line. */
@@ -103,6 +146,12 @@ typedef struct {
     const CWCellLine *cell_lines; /* Borrowed from the snapshot. */
     size_t cell_line_count;
     float cell_line_height;
+    uint8_t text_caret_only;
+    CWImageOptions image;
+    CWRect image_bounds; /* The rotated, axis-aligned frame used for wrapping. */
+    const char *image_description;
+    /* Opaque UTF-8 source metadata copied into the snapshot. */
+    const char *image_metadata;
 } CWLayoutItem;
 
 #define CW_CELL_PADDING_X 6.0f
@@ -124,6 +173,7 @@ CWORD_API void cw_document_destroy(CWDocument *document);
 CWORD_API void cw_document_set_page_setup(CWDocument *document, CWPageSetup setup);
 CWORD_API void cw_document_set_text_measurer(CWDocument *document, CWMeasureText measure_text);
 CWORD_API CWPageSetup cw_document_page_setup(const CWDocument *document);
+/* Includes slots for removed images so remaining block indices stay stable. */
 CWORD_API size_t cw_document_block_count(const CWDocument *document);
 
 /* Paragraphs are addressed by their document block index. Text offsets are UTF-8 byte offsets. */
@@ -138,6 +188,19 @@ CWORD_API int cw_paragraph_delete_text(CWDocument *document, size_t block_index,
 
 CWORD_API size_t cw_document_append_image(CWDocument *document, const char *resource,
                                            float width, float height, CWAlignment alignment);
+CWORD_API CWImageOptions cw_image_options_default(float width, float height);
+CWORD_API size_t cw_document_add_image(CWDocument *document, const char *resource,
+                                       const char *description, CWImageOptions options);
+CWORD_API int cw_document_image_options(const CWDocument *document, size_t block,
+                                          CWImageOptions *options);
+CWORD_API int cw_document_set_image_options(CWDocument *document, size_t block,
+                                              CWImageOptions options);
+CWORD_API int cw_document_replace_image(CWDocument *document, size_t block, const char *resource);
+CWORD_API int cw_document_set_image_description(CWDocument *document, size_t block,
+                                                  const char *description);
+CWORD_API int cw_document_set_image_metadata(CWDocument *document, size_t block,
+                                               const char *metadata);
+CWORD_API int cw_document_remove_image(CWDocument *document, size_t block);
 CWORD_API size_t cw_document_append_table(CWDocument *document, size_t rows, size_t columns,
                                            const float *column_widths);
 CWORD_API int cw_table_set_cell(CWDocument *document, size_t block_index, size_t row, size_t column,
