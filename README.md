@@ -53,6 +53,21 @@ ctest --test-dir build --output-on-failure
 If Qt 6.4 or newer is installed, CMake also creates the `ChantFlow` target. Disable it explicitly with
 `-DCWORD_BUILD_QT=OFF` when only the engine is needed.
 
+## Build a release
+
+Run the host-aware release script from macOS, Linux, or Windows Git Bash:
+
+```sh
+./build-release.sh
+```
+
+On macOS it builds the native Swift app, assembles and ad-hoc signs `releases/ChantFlow.app`, and
+also creates a versioned zip. On Windows and Linux it builds the Qt frontend and creates a versioned
+archive under `releases/`. Windows requires `windeployqt` from the matching Qt installation. On
+Linux, install `linuxdeployqt` to bundle the Qt runtime; without it, the archive expects Qt 6.4 or
+newer to be installed on the destination system. Set `BUILD_DIR` or `RELEASE_DIR` to override the
+default working and output directories.
+
 ## Run the macOS app
 
 ```sh
