@@ -34,9 +34,9 @@ private let measureDocumentText: CWMeasureText = { text, length, style in
 }
 
 @main
-struct CWordMacApp: App {
+struct ChantFlowApp: App {
     var body: some Scene {
-        WindowGroup("CWord") {
+        WindowGroup("ChantFlow") {
             EditorView()
                 .frame(minWidth: 820, minHeight: 640)
         }
@@ -426,7 +426,7 @@ final class EditorEngine: ObservableObject {
         accent.foreground = CWColor(r: 183, g: 54, b: 83, a: 255)
 
         let heading = cw_document_append_paragraph(document, CW_ALIGN_CENTER, 4, 20)
-        "CWord Processor".withCString { _ = cw_paragraph_append_text(document, heading, $0, title) }
+        "ChantFlow".withCString { _ = cw_paragraph_append_text(document, heading, $0, title) }
         let intro = cw_document_append_paragraph(document, CW_ALIGN_LEFT, 0, 14)
         "A native macOS editor powered by a portable ".withCString {
             _ = cw_paragraph_append_text(document, intro, $0, body)

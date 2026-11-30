@@ -1,6 +1,6 @@
-# CWord Processor
+# ChantFlow
 
-CWord is a cross-platform word processor foundation with one portable C document and pagination
+ChantFlow is a cross-platform word processor foundation with one portable C document and pagination
 engine, a native SwiftUI/AppKit frontend for macOS, and a Qt 6 Widgets frontend for Windows and
 Linux.
 
@@ -50,13 +50,13 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-If Qt 6.4 or newer is installed, CMake also creates the `CWordQt` target. Disable it explicitly with
+If Qt 6.4 or newer is installed, CMake also creates the `ChantFlow` target. Disable it explicitly with
 `-DCWORD_BUILD_QT=OFF` when only the engine is needed.
 
 ## Run the macOS app
 
 ```sh
-swift run CWordMac
+swift run ChantFlow
 ```
 
 The Swift package compiles the same C sources as a native Swift target dependency; there is no
@@ -69,7 +69,7 @@ Install Qt 6 development packages, then build with CMake. For example:
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_PREFIX_PATH=/path/to/Qt/6.x/gcc_64
 cmake --build build
-./build/apps/qt/CWordQt
+./build/apps/qt/ChantFlow
 ```
 
 On Windows, use the Qt installation's matching MSVC or MinGW kit and run `windeployqt` on the built

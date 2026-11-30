@@ -27,7 +27,7 @@ static void test_rich_document_layout(void) {
 
     paragraph = cw_document_append_paragraph(document, CW_ALIGN_CENTER, 0.0f, 16.0f);
     assert(paragraph != SIZE_MAX);
-    assert(cw_paragraph_append_text(document, paragraph, "CWord Processor", heading));
+    assert(cw_paragraph_append_text(document, paragraph, "ChantFlow", heading));
 
     paragraph = cw_document_append_paragraph(document, CW_ALIGN_LEFT, 0.0f, 12.0f);
     assert(cw_paragraph_append_text(document, paragraph,

@@ -2,10 +2,10 @@
 import PackageDescription
 
 let package = Package(
-    name: "CWordProcessor",
+    name: "ChantFlow",
     platforms: [.macOS(.v14)],
     products: [
-        .executable(name: "CWordMac", targets: ["CWordMac"])
+        .executable(name: "ChantFlow", targets: ["ChantFlow"])
     ],
     targets: [
         .target(
@@ -16,7 +16,7 @@ let package = Package(
             cSettings: [.headerSearchPath("include")]
         ),
         .executableTarget(
-            name: "CWordMac",
+            name: "ChantFlow",
             dependencies: ["CWordCore"],
             path: "apps/macos",
             resources: [.process("Resources")]

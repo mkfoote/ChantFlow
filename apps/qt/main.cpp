@@ -113,7 +113,7 @@ private:
         accent.foreground = {183, 54, 83, 255};
 
         auto paragraph = cw_document_append_paragraph(document_, CW_ALIGN_CENTER, 4.0f, 20.0f);
-        cw_paragraph_append_text(document_, paragraph, "CWord Processor", title);
+        cw_paragraph_append_text(document_, paragraph, "ChantFlow", title);
         paragraph = cw_document_append_paragraph(document_, CW_ALIGN_LEFT, 0.0f, 14.0f);
         cw_paragraph_append_text(document_, paragraph,
                                  "A Qt editor powered by a portable ", body);
@@ -261,7 +261,7 @@ private:
 class EditorWindow final : public QMainWindow {
 public:
     EditorWindow() {
-        setWindowTitle(QStringLiteral("CWord"));
+        setWindowTitle(QStringLiteral("ChantFlow"));
         resize(940, 760);
         canvas_ = new DocumentCanvas(&engine_, [this](CWTextTarget target) { editText(target); });
         auto *scroll = new QScrollArea;
@@ -384,8 +384,8 @@ private:
 
 int main(int argc, char **argv) {
     QApplication application(argc, argv);
-    QApplication::setApplicationName(QStringLiteral("CWord"));
-    QApplication::setOrganizationName(QStringLiteral("CWord Project"));
+    QApplication::setApplicationName(QStringLiteral("ChantFlow"));
+    QApplication::setOrganizationName(QStringLiteral("ChantFlow Project"));
     EditorWindow window;
     window.show();
     return application.exec();
