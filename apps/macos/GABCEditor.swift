@@ -187,7 +187,9 @@ struct GABCPreview: NSViewRepresentable {
         view.setValue(false, forKey: "drawsBackground")
         context.coordinator.webView = view
         model.renderer = context.coordinator
-        if let html = Bundle.module.url(forResource: "GABCPreview", withExtension: "html") {
+        let previewURL = Bundle.main.url(forResource: "GABCPreview", withExtension: "html")
+            ?? Bundle.module.url(forResource: "GABCPreview", withExtension: "html")
+        if let html = previewURL {
             view.loadFileURL(html, allowingReadAccessTo: html.deletingLastPathComponent())
         } else {
             model.previewFinished(error: "The GABC renderer is missing.")
