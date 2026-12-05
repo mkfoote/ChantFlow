@@ -32,6 +32,12 @@ versioned copy of its GABC source in document metadata, so selecting it exposes 
 the score to be revised without starting over. Rendering is local and uses the Exsurge approach from
 the Source & Summit legacy editor with the syntax implemented by the included Gregorio project.
 
+Use the standard File menu commands (New, Open, Save, and Save As) to work with `.cfd`
+documents on macOS, Windows, and Linux. The versioned format is portable between platforms and
+preserves page setup, rich text, tables, image options, GABC metadata, and embedded image bytes.
+Writes are atomic, both frontends warn before replacing a document with unsaved changes, and the
+Qt frontend also confirms before a window with unsaved changes closes.
+
 ## Repository layout
 
 ```text
@@ -94,6 +100,6 @@ executable before distributing it.
 
 The project is an extensible editor core, not yet a production replacement for Word or Pages.
 The next engineering layers should be cross-paragraph editing and selection, undo/redo
-transactions, document persistence/import/export, headers and
+transactions, external format import/export, headers and
 footers, printing/PDF export, accessibility, and recovery/autosave. The C ABI is intentionally
 opaque so those capabilities can be added without coupling them to a specific frontend toolkit.

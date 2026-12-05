@@ -22,6 +22,8 @@ typedef struct {
     char *resource;
     char *description;
     char *metadata;
+    uint8_t *data;
+    size_t data_size;
     CWImageOptions options;
 } CWImage;
 
@@ -182,6 +184,7 @@ void cw_document_destroy(CWDocument *document) {
             free(block->value.image.resource);
             free(block->value.image.description);
             free(block->value.image.metadata);
+            free(block->value.image.data);
         }
         else if (block->type == CW_BLOCK_TABLE) table_dispose(&block->value.table);
     }
@@ -388,7 +391,8 @@ size_t cw_document_add_image(CWDocument *document, const char *resource,
     }
     CWBlock *block = &document->blocks[document->count];
     block->type = CW_BLOCK_IMAGE;
-    block->value.image = (CWImage){copy, label, metadata, options};
+    block->value.image = (CWImage){.resource = copy, .description = label,
+                                   .metadata = metadata, .options = options};
     return document->count++;
 }
 
@@ -449,12 +453,28 @@ int cw_document_set_image_metadata(CWDocument *document, size_t block, const cha
     return 1;
 }
 
+int cw_document_set_image_data(CWDocument *document, size_t block, const void *data, size_t size) {
+    CWImage *image = get_image(document, block);
+    uint8_t *copy = NULL;
+    if (!image || (size && !data)) return 0;
+    if (size) {
+        copy = (uint8_t *)malloc(size);
+        if (!copy) return 0;
+        memcpy(copy, data, size);
+    }
+    free(image->data);
+    image->data = copy;
+    image->data_size = size;
+    return 1;
+}
+
 int cw_document_remove_image(CWDocument *document, size_t block) {
     CWImage *image = get_image(document, block);
     if (!image) return 0;
     free(image->resource);
     free(image->description);
     free(image->metadata);
+    free(image->data);
     document->blocks[block].type = CW_BLOCK_REMOVED;
     return 1;
 }
@@ -525,6 +545,315 @@ int cw_table_set_header_rows(CWDocument *document, size_t block_index, size_t he
     table->header_rows = header_rows;
     return 1;
 }
+
+/* The file format deliberately uses fixed-width little-endian values rather than
+   dumping C structs, whose enum, size_t, and padding layouts differ by platform. */
+typedef struct { uint8_t *data; size_t size, capacity; int ok; } CWWriter;
+typedef struct { const uint8_t *data; size_t size, offset; int ok; } CWReader;
+
+static void writer_bytes(CWWriter *writer, const void *data, size_t size) {
+    size_t wanted, capacity;
+    uint8_t *grown;
+    if (!writer->ok || size > SIZE_MAX - writer->size) { writer->ok = 0; return; }
+    wanted = writer->size + size;
+    if (wanted > writer->capacity) {
+        capacity = writer->capacity ? writer->capacity : 256;
+        while (capacity < wanted) {
+            if (capacity > SIZE_MAX / 2) { capacity = wanted; break; }
+            capacity *= 2;
+        }
+        grown = (uint8_t *)realloc(writer->data, capacity);
+        if (!grown) { writer->ok = 0; return; }
+        writer->data = grown;
+        writer->capacity = capacity;
+    }
+    if (size) memcpy(writer->data + writer->size, data, size);
+    writer->size = wanted;
+}
+
+static void writer_u8(CWWriter *writer, uint8_t value) { writer_bytes(writer, &value, 1); }
+static void writer_u32(CWWriter *writer, uint32_t value) {
+    uint8_t bytes[4] = {(uint8_t)value, (uint8_t)(value >> 8),
+                        (uint8_t)(value >> 16), (uint8_t)(value >> 24)};
+    writer_bytes(writer, bytes, sizeof(bytes));
+}
+static void writer_u64(CWWriter *writer, uint64_t value) {
+    uint8_t bytes[8];
+    size_t index;
+    for (index = 0; index < 8; ++index) bytes[index] = (uint8_t)(value >> (index * 8));
+    writer_bytes(writer, bytes, sizeof(bytes));
+}
+static void writer_float(CWWriter *writer, float value) {
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    writer_u32(writer, bits);
+}
+static void writer_blob(CWWriter *writer, const void *data, size_t size) {
+    writer_u64(writer, (uint64_t)size);
+    writer_bytes(writer, data, size);
+}
+static void writer_string(CWWriter *writer, const char *value) {
+    if (!value) value = "";
+    writer_blob(writer, value, strlen(value));
+}
+
+static void reader_bytes(CWReader *reader, void *destination, size_t size) {
+    if (!reader->ok || size > reader->size - reader->offset) { reader->ok = 0; return; }
+    if (size) memcpy(destination, reader->data + reader->offset, size);
+    reader->offset += size;
+}
+static uint8_t reader_u8(CWReader *reader) {
+    uint8_t value = 0; reader_bytes(reader, &value, 1); return value;
+}
+static uint32_t reader_u32(CWReader *reader) {
+    uint8_t bytes[4] = {0};
+    reader_bytes(reader, bytes, sizeof(bytes));
+    return (uint32_t)bytes[0] | (uint32_t)bytes[1] << 8 |
+           (uint32_t)bytes[2] << 16 | (uint32_t)bytes[3] << 24;
+}
+static uint64_t reader_u64(CWReader *reader) {
+    uint8_t bytes[8] = {0};
+    uint64_t value = 0;
+    size_t index;
+    reader_bytes(reader, bytes, sizeof(bytes));
+    for (index = 0; index < 8; ++index) value |= (uint64_t)bytes[index] << (index * 8);
+    return value;
+}
+static float reader_float(CWReader *reader) {
+    uint32_t bits = reader_u32(reader);
+    float value;
+    memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+static int reader_size(CWReader *reader, size_t *value, size_t limit) {
+    uint64_t stored = reader_u64(reader);
+    if (!reader->ok || stored > (uint64_t)SIZE_MAX || stored > limit) {
+        reader->ok = 0; return 0;
+    }
+    *value = (size_t)stored;
+    return 1;
+}
+static char *reader_string(CWReader *reader) {
+    size_t length;
+    char *value;
+    if (!reader_size(reader, &length, reader->size) || length > reader->size - reader->offset) {
+        reader->ok = 0; return NULL;
+    }
+    value = (char *)malloc(length + 1);
+    if (!value) { reader->ok = 0; return NULL; }
+    reader_bytes(reader, value, length);
+    value[length] = '\0';
+    if (memchr(value, '\0', length)) { free(value); reader->ok = 0; return NULL; }
+    return value;
+}
+
+static void writer_color(CWWriter *writer, CWColor color) { writer_bytes(writer, &color, 4); }
+static CWColor reader_color(CWReader *reader) {
+    CWColor color = {0}; reader_bytes(reader, &color, 4); return color;
+}
+static void writer_style(CWWriter *writer, const CWTextStyle *style) {
+    writer_string(writer, style->font_family);
+    writer_float(writer, style->font_size);
+    writer_u8(writer, style->bold); writer_u8(writer, style->italic);
+    writer_u8(writer, style->underline); writer_u8(writer, style->strikethrough);
+    writer_color(writer, style->foreground); writer_color(writer, style->background);
+}
+static CWTextStyle reader_style(CWReader *reader) {
+    CWTextStyle style = {0};
+    style.font_family = reader_string(reader);
+    style.font_size = reader_float(reader);
+    style.bold = reader_u8(reader); style.italic = reader_u8(reader);
+    style.underline = reader_u8(reader); style.strikethrough = reader_u8(reader);
+    style.foreground = reader_color(reader); style.background = reader_color(reader);
+    if (!isfinite(style.font_size) || style.font_size <= 0 || style.font_size > 10000 ||
+        style.bold > 1 || style.italic > 1 || style.underline > 1 || style.strikethrough > 1)
+        reader->ok = 0;
+    return style;
+}
+static void writer_paragraph(CWWriter *writer, const CWParagraph *paragraph) {
+    size_t index;
+    writer_u32(writer, (uint32_t)paragraph->alignment);
+    writer_float(writer, paragraph->space_before); writer_float(writer, paragraph->space_after);
+    writer_u64(writer, (uint64_t)paragraph->count);
+    for (index = 0; index < paragraph->count; ++index) {
+        writer_string(writer, paragraph->runs[index].text);
+        writer_style(writer, &paragraph->runs[index].style);
+    }
+}
+static int reader_paragraph(CWReader *reader, CWParagraph *paragraph) {
+    size_t count, index;
+    memset(paragraph, 0, sizeof(*paragraph));
+    paragraph->alignment = (CWAlignment)reader_u32(reader);
+    paragraph->space_before = reader_float(reader); paragraph->space_after = reader_float(reader);
+    if (paragraph->alignment < CW_ALIGN_LEFT || paragraph->alignment > CW_ALIGN_JUSTIFIED ||
+        !isfinite(paragraph->space_before) || !isfinite(paragraph->space_after) ||
+        !reader_size(reader, &count, 1000000)) return 0;
+    for (index = 0; index < count && reader->ok; ++index) {
+        char *text = reader_string(reader);
+        CWTextStyle style = reader_style(reader);
+        if (!reader->ok || !paragraph_reserve(paragraph, paragraph->count + 1)) {
+            free(text); style_dispose(&style); reader->ok = 0; break;
+        }
+        paragraph->runs[paragraph->count++] = (CWRun){text, style};
+    }
+    return reader->ok;
+}
+
+static void writer_image_options(CWWriter *writer, const CWImageOptions *options) {
+    writer_float(writer, options->width); writer_float(writer, options->height);
+    writer_float(writer, options->x); writer_float(writer, options->y);
+    writer_float(writer, options->spacing); writer_float(writer, options->rotation);
+    writer_float(writer, options->opacity); writer_float(writer, options->crop_x);
+    writer_float(writer, options->crop_y); writer_float(writer, options->crop_width);
+    writer_float(writer, options->crop_height);
+    writer_u32(writer, (uint32_t)options->placement); writer_u32(writer, (uint32_t)options->wrap);
+    writer_u32(writer, (uint32_t)options->alignment);
+    writer_u64(writer, (uint64_t)options->page);
+    writer_u64(writer, options->anchor == SIZE_MAX ? UINT64_MAX : (uint64_t)options->anchor);
+    writer_u64(writer, (uint64_t)options->anchor_offset); writer_u32(writer, (uint32_t)options->layer);
+    writer_u8(writer, options->lock_aspect); writer_u8(writer, options->flip_x);
+    writer_u8(writer, options->flip_y); writer_float(writer, options->border_width);
+    writer_color(writer, options->border_color); writer_u8(writer, options->shadow);
+    writer_u32(writer, (uint32_t)options->mask); writer_float(writer, options->brightness);
+    writer_float(writer, options->contrast); writer_float(writer, options->saturation);
+}
+static CWImageOptions reader_image_options(CWReader *reader) {
+    CWImageOptions options = {0};
+    uint64_t page, anchor, anchor_offset;
+    options.width = reader_float(reader); options.height = reader_float(reader);
+    options.x = reader_float(reader); options.y = reader_float(reader);
+    options.spacing = reader_float(reader); options.rotation = reader_float(reader);
+    options.opacity = reader_float(reader); options.crop_x = reader_float(reader);
+    options.crop_y = reader_float(reader); options.crop_width = reader_float(reader);
+    options.crop_height = reader_float(reader);
+    options.placement = (CWImagePlacement)reader_u32(reader);
+    options.wrap = (CWImageWrap)reader_u32(reader); options.alignment = (CWAlignment)reader_u32(reader);
+    page = reader_u64(reader); anchor = reader_u64(reader); anchor_offset = reader_u64(reader);
+    if (page > SIZE_MAX || (anchor != UINT64_MAX && anchor > SIZE_MAX) || anchor_offset > SIZE_MAX)
+        reader->ok = 0;
+    options.page = (size_t)page; options.anchor = anchor == UINT64_MAX ? SIZE_MAX : (size_t)anchor;
+    options.anchor_offset = (size_t)anchor_offset; options.layer = (int32_t)reader_u32(reader);
+    options.lock_aspect = reader_u8(reader); options.flip_x = reader_u8(reader);
+    options.flip_y = reader_u8(reader); options.border_width = reader_float(reader);
+    options.border_color = reader_color(reader); options.shadow = reader_u8(reader);
+    options.mask = (CWImageMask)reader_u32(reader); options.brightness = reader_float(reader);
+    options.contrast = reader_float(reader); options.saturation = reader_float(reader);
+    if (options.alignment < CW_ALIGN_LEFT || options.alignment > CW_ALIGN_JUSTIFIED ||
+        options.lock_aspect > 1 || options.flip_x > 1 || options.flip_y > 1 || options.shadow > 1)
+        reader->ok = 0;
+    return options;
+}
+
+int cw_document_serialize(const CWDocument *document, void **data, size_t *size) {
+    static const uint8_t magic[8] = {'C','H','A','N','T','F','L','W'};
+    CWWriter writer = {.ok = 1};
+    size_t block_index;
+    if (!document || !data || !size) return 0;
+    *data = NULL; *size = 0;
+    writer_bytes(&writer, magic, sizeof(magic)); writer_u32(&writer, 1);
+    writer_float(&writer, document->page.width); writer_float(&writer, document->page.height);
+    writer_float(&writer, document->page.margin_top); writer_float(&writer, document->page.margin_right);
+    writer_float(&writer, document->page.margin_bottom); writer_float(&writer, document->page.margin_left);
+    writer_u64(&writer, (uint64_t)document->count);
+    for (block_index = 0; block_index < document->count && writer.ok; ++block_index) {
+        const CWBlock *block = &document->blocks[block_index];
+        writer_u8(&writer, (uint8_t)block->type);
+        if (block->type == CW_BLOCK_PARAGRAPH) writer_paragraph(&writer, &block->value.paragraph);
+        else if (block->type == CW_BLOCK_IMAGE) {
+            const CWImage *image = &block->value.image;
+            writer_string(&writer, image->resource); writer_string(&writer, image->description);
+            writer_string(&writer, image->metadata); writer_image_options(&writer, &image->options);
+            writer_blob(&writer, image->data, image->data_size);
+        } else if (block->type == CW_BLOCK_TABLE) {
+            const CWTable *table = &block->value.table;
+            size_t index;
+            writer_u64(&writer, table->rows); writer_u64(&writer, table->columns);
+            writer_u64(&writer, table->header_rows);
+            for (index = 0; index < table->columns; ++index) writer_float(&writer, table->column_widths[index]);
+            for (index = 0; index < table->rows * table->columns; ++index) {
+                writer_string(&writer, table->cells[index].text);
+                writer_color(&writer, table->cells[index].fill);
+                writer_paragraph(&writer, &table->cells[index].paragraph);
+            }
+        } else if (block->type != CW_BLOCK_REMOVED) writer.ok = 0;
+    }
+    if (!writer.ok) { free(writer.data); return 0; }
+    *data = writer.data; *size = writer.size;
+    return 1;
+}
+
+CWDocument *cw_document_deserialize(const void *data, size_t size) {
+    static const uint8_t magic[8] = {'C','H','A','N','T','F','L','W'};
+    uint8_t actual_magic[8];
+    CWReader reader = {(const uint8_t *)data, size, 0, data != NULL};
+    CWDocument *document = NULL;
+    size_t count, block_index;
+    CWPageSetup page;
+    reader_bytes(&reader, actual_magic, sizeof(actual_magic));
+    if (!reader.ok || memcmp(actual_magic, magic, sizeof(magic)) || reader_u32(&reader) != 1) return NULL;
+    page.width = reader_float(&reader); page.height = reader_float(&reader);
+    page.margin_top = reader_float(&reader); page.margin_right = reader_float(&reader);
+    page.margin_bottom = reader_float(&reader); page.margin_left = reader_float(&reader);
+    if (!reader_size(&reader, &count, 1000000)) return NULL;
+    document = cw_document_create();
+    if (!document) return NULL;
+    cw_document_set_page_setup(document, page);
+    if (memcmp(&document->page, &page, sizeof(page)) || !reserve_blocks(document, count)) reader.ok = 0;
+    for (block_index = 0; block_index < count && reader.ok; ++block_index) {
+        CWBlock *block = &document->blocks[document->count++];
+        memset(block, 0, sizeof(*block));
+        block->type = (CWBlockType)reader_u8(&reader);
+        if (block->type == CW_BLOCK_PARAGRAPH) {
+            reader_paragraph(&reader, &block->value.paragraph);
+        } else if (block->type == CW_BLOCK_IMAGE) {
+            CWImage *image = &block->value.image;
+            size_t data_size;
+            image->resource = reader_string(&reader); image->description = reader_string(&reader);
+            image->metadata = reader_string(&reader); image->options = reader_image_options(&reader);
+            if (reader_size(&reader, &data_size, 512u * 1024u * 1024u) &&
+                data_size <= reader.size - reader.offset) {
+                if (data_size) {
+                    image->data = (uint8_t *)malloc(data_size);
+                    if (!image->data) reader.ok = 0;
+                    else reader_bytes(&reader, image->data, data_size);
+                }
+                image->data_size = data_size;
+            } else reader.ok = 0;
+        } else if (block->type == CW_BLOCK_TABLE) {
+            CWTable *table = &block->value.table;
+            size_t index;
+            if (!reader_size(&reader, &table->rows, 100000) ||
+                !reader_size(&reader, &table->columns, 10000) ||
+                !reader_size(&reader, &table->header_rows, 100000) ||
+                !table->rows || !table->columns || table->rows > SIZE_MAX / table->columns ||
+                table->header_rows > table->rows) { reader.ok = 0; continue; }
+            table->column_widths = (float *)calloc(table->columns, sizeof(float));
+            table->cells = (CWCell *)calloc(table->rows * table->columns, sizeof(CWCell));
+            if (!table->column_widths || !table->cells) { reader.ok = 0; continue; }
+            for (index = 0; index < table->columns; ++index) {
+                table->column_widths[index] = reader_float(&reader);
+                if (!isfinite(table->column_widths[index]) || table->column_widths[index] <= 0) reader.ok = 0;
+            }
+            for (index = 0; index < table->rows * table->columns && reader.ok; ++index) {
+                table->cells[index].text = reader_string(&reader);
+                table->cells[index].fill = reader_color(&reader);
+                reader_paragraph(&reader, &table->cells[index].paragraph);
+            }
+        } else if (block->type != CW_BLOCK_REMOVED) reader.ok = 0;
+    }
+    if (reader.ok && reader.offset != reader.size) reader.ok = 0;
+    if (reader.ok) {
+        for (block_index = 0; block_index < document->count; ++block_index)
+            if (document->blocks[block_index].type == CW_BLOCK_IMAGE &&
+                !valid_image_options(document, document->blocks[block_index].value.image.options)) {
+                reader.ok = 0; break;
+            }
+    }
+    if (!reader.ok) { cw_document_destroy(document); return NULL; }
+    return document;
+}
+
+void cw_document_serialized_data_destroy(void *data) { free(data); }
 
 static int layout_add_page(CWLayout *layout) {
     CWLayoutPage *pages;
@@ -1042,6 +1371,8 @@ static void discard_text_line(CWLayoutPage *page, size_t start) {
         free((void *)item->text);
         free((void *)item->resource);
         free((void *)item->image_description);
+        free((void *)item->image_metadata);
+        free((void *)item->image_data);
         style_dispose(&item->style);
     }
 }
@@ -1231,6 +1562,13 @@ static int place_image(CWLayout *layout, const CWImage *image, uint32_t block, s
     item->resource = cw_strdup(image->resource);
     item->image_description = cw_strdup(image->description);
     item->image_metadata = cw_strdup(image->metadata);
+    if (image->data_size) {
+        uint8_t *data = (uint8_t *)malloc(image->data_size);
+        if (!data) return 0;
+        memcpy(data, image->data, image->data_size);
+        item->image_data = data;
+        item->image_data_size = image->data_size;
+    }
     item->block_index = block;
     return item->resource && item->image_description && item->image_metadata;
 }
@@ -1632,6 +1970,7 @@ void cw_layout_destroy(CWLayout *layout) {
             free((void *)item->resource);
             free((void *)item->image_description);
             free((void *)item->image_metadata);
+            free((void *)item->image_data);
             for (size_t line = 0; line < item->cell_line_count; ++line) {
                 const CWCellLine *span = &item->cell_lines[line];
                 for (size_t run = 0; run < span->run_count; ++run)

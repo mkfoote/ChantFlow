@@ -527,6 +527,63 @@ static void test_inline_images_follow_exact_text_edits(void) {
     cw_document_destroy(document);
 }
 
+static void test_document_serialization_round_trip(void) {
+    static const unsigned char png_stub[] = {0x89, 'P', 'N', 'G', 13, 10, 26, 10};
+    CWDocument *document = cw_document_create();
+    CWPageSetup setup = {595.28f, 841.89f, 42, 43, 44, 45};
+    CWTextStyle normal = cw_text_style_default();
+    CWTextStyle emphasis = normal;
+    void *bytes = NULL;
+    size_t byte_count = 0;
+    emphasis.font_family = "serif";
+    emphasis.font_size = 19;
+    emphasis.bold = 1;
+    emphasis.background = (CWColor){250, 240, 120, 255};
+    cw_document_set_page_setup(document, setup);
+    size_t paragraph = cw_document_append_paragraph(document, CW_ALIGN_RIGHT, 3, 9);
+    assert(cw_paragraph_append_text(document, paragraph, "Portable ", normal));
+    assert(cw_paragraph_append_text(document, paragraph, "document", emphasis));
+    CWImageOptions options = cw_image_options_default(123, 87);
+    options.placement = CW_IMAGE_ON_PAGE;
+    options.wrap = CW_IMAGE_IN_FRONT;
+    options.page = 2;
+    options.x = 17;
+    options.y = 29;
+    size_t image = cw_document_add_image(document, "embedded-image", "An image", options);
+    assert(image != SIZE_MAX);
+    assert(cw_document_set_image_metadata(document, image, "{\"source\":\"test\"}"));
+    assert(cw_document_set_image_data(document, image, png_stub, sizeof(png_stub)));
+    float widths[] = {1, 3};
+    size_t table = cw_document_append_table(document, 2, 2, widths);
+    assert(table != SIZE_MAX && cw_table_set_header_rows(document, table, 1));
+    assert(cw_table_set_cell(document, table, 0, 0, "Heading", emphasis,
+                             (CWColor){220, 230, 240, 255}));
+
+    assert(cw_document_serialize(document, &bytes, &byte_count));
+    assert(bytes && byte_count > 64);
+    CWDocument *loaded = cw_document_deserialize(bytes, byte_count);
+    assert(loaded);
+    assert(cw_document_block_count(loaded) == cw_document_block_count(document));
+    CWPageSetup loaded_setup = cw_document_page_setup(loaded);
+    assert(loaded_setup.width == setup.width && loaded_setup.margin_left == setup.margin_left);
+    CWLayout *layout = cw_document_layout(loaded);
+    assert(layout);
+    const CWLayoutItem *loaded_image = find_item(layout, image, NULL);
+    assert(loaded_image && strcmp(loaded_image->resource, "embedded-image") == 0);
+    assert(strcmp(loaded_image->image_description, "An image") == 0);
+    assert(strcmp(loaded_image->image_metadata, "{\"source\":\"test\"}") == 0);
+    assert(loaded_image->image_data_size == sizeof(png_stub));
+    assert(memcmp(loaded_image->image_data, png_stub, sizeof(png_stub)) == 0);
+    assert(!cw_document_deserialize(bytes, byte_count - 1));
+    ((unsigned char *)bytes)[0] = 'X';
+    assert(!cw_document_deserialize(bytes, byte_count));
+
+    cw_layout_destroy(layout);
+    cw_document_destroy(loaded);
+    cw_document_serialized_data_destroy(bytes);
+    cw_document_destroy(document);
+}
+
 int main(void) {
     test_rich_document_layout();
     test_editing_and_pagination();
@@ -539,6 +596,7 @@ int main(void) {
     test_image_flow_and_transforms();
     test_fixed_and_text_anchored_images();
     test_inline_images_follow_exact_text_edits();
+    test_document_serialization_round_trip();
     puts("cword_core_tests: all tests passed");
     return 0;
 }
