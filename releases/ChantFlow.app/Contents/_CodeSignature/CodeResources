@@ -4,6 +4,14 @@
 <dict>
 	<key>files</key>
 	<dict>
+		<key>Resources/Assets.car</key>
+		<data>
+		00f1QenkF2f0t2vxyDf0Ytb4ezU=
+		</data>
+		<key>Resources/ChantFlow.icns</key>
+		<data>
+		Dpt9SD/fU/3mpwxJKu1QlAu3SEE=
+		</data>
 		<key>Resources/GABCPreview.html</key>
 		<data>
 		F4/1PLDnBD1zT5g+uZXthqx+dTo=
@@ -19,6 +27,20 @@
 	</dict>
 	<key>files2</key>
 	<dict>
+		<key>Resources/Assets.car</key>
+		<dict>
+			<key>hash2</key>
+			<data>
+			ZBR0ePM16btjBQfq/ZfZGVtJwXHHBpgc5AWtIZ8Bo7c=
+			</data>
+		</dict>
+		<key>Resources/ChantFlow.icns</key>
+		<dict>
+			<key>hash2</key>
+			<data>
+			BAuATSx2DvV1jnGLPlsre2H83Oxxqs85hxb2k1uyLoM=
+			</data>
+		</dict>
 		<key>Resources/GABCPreview.html</key>
 		<dict>
 			<key>hash2</key>

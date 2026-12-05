@@ -67,12 +67,12 @@ Run the host-aware release script from macOS, Linux, or Windows Git Bash:
 ./build-release.sh
 ```
 
-On macOS it builds the native Swift app, assembles and ad-hoc signs `releases/ChantFlow.app`, and
-also creates a versioned zip. On Windows and Linux it builds the Qt frontend and creates a versioned
-archive under `releases/`. Windows requires `windeployqt` from the matching Qt installation. On
-Linux, install `linuxdeployqt` to bundle the Qt runtime; without it, the archive expects Qt 6.4 or
-newer to be installed on the destination system. Set `BUILD_DIR` or `RELEASE_DIR` to override the
-default working and output directories.
+On macOS it uses Xcode 26 or later to compile the app icon, builds the native Swift app, assembles
+and ad-hoc signs `releases/ChantFlow.app`, and creates a versioned zip. On Windows and Linux it
+builds the Qt frontend and creates a versioned archive under `releases/`. Windows requires
+`windeployqt` from the matching Qt installation. On Linux, install `linuxdeployqt` to bundle the Qt
+runtime. Without it, the archive expects Qt 6.4 or newer on the destination system. Set `BUILD_DIR`
+or `RELEASE_DIR` to override the default working and output directories.
 
 ## Run the macOS app
 

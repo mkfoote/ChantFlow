@@ -19,6 +19,7 @@ let package = Package(
             name: "ChantFlow",
             dependencies: ["CWordCore"],
             path: "apps/macos",
+            exclude: ["ChantFlow.icon"],
             resources: [.process("Resources")]
         )
     ]

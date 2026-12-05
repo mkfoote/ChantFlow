@@ -71,9 +71,12 @@ build_macos() {
     require swift
     require ditto
     require codesign
+    require xcrun
+    xcrun --sdk macosx --find actool >/dev/null || die "select Xcode 26 or later to compile ChantFlow.icon"
 
     local version="$1"
     local arch="$2"
+    local min_macos="14.0"
     local bin_dir app staged_app zip temp_zip
 
     note "Building ChantFlow for macOS ($arch)"
@@ -87,6 +90,16 @@ build_macos() {
     cp "$bin_dir/ChantFlow" "$staged_app/Contents/MacOS/ChantFlow"
     chmod 755 "$staged_app/Contents/MacOS/ChantFlow"
     cp "$ROOT_DIR"/apps/macos/Resources/* "$staged_app/Contents/Resources/"
+
+    note "Compiling the macOS app icon"
+    xcrun --sdk macosx actool \
+        --compile "$staged_app/Contents/Resources" \
+        --platform macosx \
+        --minimum-deployment-target "$min_macos" \
+        --app-icon ChantFlow \
+        --output-partial-info-plist "$STAGE_DIR/AppIcon-Info.plist" \
+        --output-format human-readable-text \
+        "$ROOT_DIR/apps/macos/ChantFlow.icon"
 
     printf '%s\n' \
         '<?xml version="1.0" encoding="UTF-8"?>' \
@@ -106,11 +119,14 @@ build_macos() {
         '    <key>CFBundleVersion</key>' \
         '    <string>1</string>' \
         '    <key>LSMinimumSystemVersion</key>' \
-        '    <string>14.0</string>' \
+        "    <string>$min_macos</string>" \
         '    <key>NSPrincipalClass</key>' \
         '    <string>NSApplication</string>' \
         '</dict>' \
         '</plist>' > "$staged_app/Contents/Info.plist"
+
+    # Merge the icon keys using relative paths so spaces in the checkout path are safe.
+    (cd "$STAGE_DIR" && /usr/libexec/PlistBuddy -c 'Merge AppIcon-Info.plist' ChantFlow.app/Contents/Info.plist)
 
     # Ad-hoc signing makes the locally built bundle internally consistent.
     # Distribution outside the local machine can replace this with Developer ID signing.
